@@ -4,21 +4,19 @@ from __future__ import annotations
 
 import argparse
 import logging
-import re
 import sys
 import uuid
-from dataclasses import replace
 from datetime import datetime
-from decimal import Decimal
 from pathlib import Path
 
 from .config import ConfigError, load_config
-from .models import AnalysisResult, RunMeta
-from .pipeline import analyze
+from .models import RunMeta
+from .pipeline import analyze, filter_result
 from .sinks import CompositeSink, ExcelReportSink, JsonlAlertSink, SqliteAlertSink
 from .sources import DataSourceError, ExcelDataSource
 
 LOGGER = logging.getLogger("risk_inspection")
+_filter_result = filter_result
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -43,104 +41,35 @@ def build_parser() -> argparse.ArgumentParser:
         "--period", default=None, help="只输出指定期间：YYYY 或 YYYY-MM"
     )
     analyze_parser.add_argument("--unit", default=None, help="只输出指定单位")
+
+    serve_parser = subparsers.add_parser("serve", help="启动 HTTP API 计算组件服务")
+    serve_parser.add_argument("--host", default="0.0.0.0", help="监听地址，默认 0.0.0.0")
+    serve_parser.add_argument("--port", type=int, default=8000, help="监听端口，默认 8000")
+    serve_parser.add_argument("--config", default=None, help="规则配置文件路径")
+    serve_parser.add_argument(
+        "--upload-dir",
+        default="output/uploads",
+        help="上传 Excel 临时槽位目录，默认 output/uploads",
+    )
+    serve_parser.add_argument(
+        "--ttl",
+        type=int,
+        default=1800,
+        help="异步结果在内存中保留的秒数，默认 1800",
+    )
+    serve_parser.add_argument(
+        "--max-workers", type=int, default=2, help="后台计算线程池大小，默认 2"
+    )
+    serve_parser.add_argument(
+        "--max-cached-tasks",
+        type=int,
+        default=20,
+        help="内存中最多保留的终态任务数，默认 20",
+    )
+    serve_parser.add_argument(
+        "--reload", action="store_true", help="开发模式热重载（仅使用默认参数）"
+    )
     return parser
-
-
-def _filter_result(
-    result: AnalysisResult, period: str | None, unit: str | None
-) -> AnalysisResult:
-    if not period and not unit:
-        return result
-
-    alerts = result.alerts
-    indicators = result.indicators
-    groups = result.groups
-    name_samples = result.name_samples
-
-    if period:
-        if re.fullmatch(r"\d{4}", period):
-            alerts = [alert for alert in alerts if alert.business_date.year == int(period)]
-            indicators = [
-                indicator
-                for indicator in indicators
-                if (indicator.period_type == "YEAR" and indicator.period_key == period)
-                or (
-                    indicator.period_type == "MONTH"
-                    and indicator.period_key.startswith(f"{period}-")
-                )
-            ]
-            name_samples = [
-                row
-                for row in name_samples
-                if str(row.get("period_key", "")).startswith(f"{period}-")
-            ]
-        elif re.fullmatch(r"\d{4}-\d{2}", period):
-            month = int(period.split("-")[1])
-            if not 1 <= month <= 12:
-                raise ValueError("--period 月份必须在 01~12 之间")
-            alerts = [
-                alert
-                for alert in alerts
-                if alert.business_date.strftime("%Y-%m") == period
-            ]
-            indicators = [
-                indicator
-                for indicator in indicators
-                if indicator.period_type == "MONTH" and indicator.period_key == period
-            ]
-            name_samples = [
-                row for row in name_samples if row.get("period_key") == period
-            ]
-        else:
-            raise ValueError("--period 格式应为 YYYY 或 YYYY-MM")
-
-    if unit:
-        alerts = [alert for alert in alerts if alert.unit == unit]
-        indicators = [indicator for indicator in indicators if indicator.unit == unit]
-        name_samples = [row for row in name_samples if row.get("unit") == unit]
-
-    alert_by_id = {
-        alert.project_id: alert
-        for alert in alerts
-        if alert.rule_code == "FRAGMENTED_PURCHASE"
-    }
-    filtered_groups: list[dict] = []
-    for row in groups:
-        if unit and row.get("unit") != unit:
-            continue
-        overlap_ids = [
-            pid for pid in row.get("project_ids", []) if pid in alert_by_id
-        ]
-        if not overlap_ids:
-            continue
-        updated = dict(row)
-        if period:
-            updated["period_project_count"] = len(overlap_ids)
-            updated["period_total"] = sum(
-                (alert_by_id[pid].deal_amount or Decimal(0)) for pid in overlap_ids
-            )
-        filtered_groups.append(updated)
-    groups = filtered_groups
-
-    run = replace(
-        result.run,
-        alert_count=len(alerts),
-        project_ledger_alert_count=sum(
-            1 for alert in alerts if alert.rule_code == "SHOULD_TENDER"
-        ),
-        fragmented_alert_count=sum(
-            1 for alert in alerts if alert.rule_code == "FRAGMENTED_PURCHASE"
-        ),
-    )
-    return AnalysisResult(
-        run=run,
-        alerts=alerts,
-        indicators=indicators,
-        quality=result.quality,
-        quality_details=result.quality_details,
-        groups=groups,
-        name_samples=name_samples,
-    )
 
 
 def _record_failure(
@@ -169,10 +98,45 @@ def _record_failure(
         LOGGER.warning("写入失败运行记录到 SQLite 失败", exc_info=True)
 
 
+def _run_serve(args: argparse.Namespace) -> int:
+    try:
+        import uvicorn
+        from .api import create_app
+    except ImportError as exc:  # pragma: no cover
+        LOGGER.error(
+            "启动 HTTP 服务缺少依赖，请安装 api 可选依赖：python -m pip install -e \".[api]\"（%s）",
+            exc,
+        )
+        return 2
+
+    if args.reload:
+        uvicorn.run(
+            "risk_inspection.api:create_app",
+            factory=True,
+            host=args.host,
+            port=args.port,
+            reload=True,
+        )
+        return 0
+
+    app = create_app(
+        config_path=args.config,
+        upload_dir=args.upload_dir,
+        max_workers=args.max_workers,
+        ttl_seconds=args.ttl,
+        max_cached_tasks=args.max_cached_tasks,
+    )
+    uvicorn.run(app, host=args.host, port=args.port)
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+
+    if args.command == "serve":
+        return _run_serve(args)
 
     if not args.project_ledger and not args.small_purchase:
         parser.error("至少提供 --project-ledger 或 --small-purchase 之一")

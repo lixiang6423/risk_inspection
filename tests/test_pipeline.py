@@ -155,7 +155,9 @@ def test_filter_result_by_period_and_unit(tmp_path, config_path) -> None:
     year_filtered = _filter_result(result, "2026", "测试供电局")
     period_types = {ind.period_type for ind in year_filtered.indicators}
     assert period_types == {"YEAR", "MONTH"}
-    assert len(year_filtered.groups) == 2
+    assert len(year_filtered.groups) == 1
+    assert year_filtered.groups[0]["matched_rules"] == "R1,R3"
+    assert year_filtered.groups[0]["group_id"] == "GRP-0001"
     assert len(year_filtered.name_samples) == 4
 
     other_unit = _filter_result(result, "2026", "广州供电局")

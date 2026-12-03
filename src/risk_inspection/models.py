@@ -5,7 +5,9 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import Decimal
-from typing import Any
+from typing import Any, Callable
+
+ProgressCallback = Callable[[str, int, str, dict[str, Any] | None], None]
 
 
 @dataclass
@@ -75,6 +77,7 @@ class RiskAlert:
     risk_description: str = ""
     matched_rules: str = ""
     group_key: str = ""
+    group_id: str = ""
     window_start: datetime | None = None
     window_end: datetime | None = None
     window_total: Decimal | None = None

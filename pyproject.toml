@@ -22,6 +22,11 @@ semantic = [
     "scikit-learn>=1.3",
     "scipy>=1.11",
 ]
+api = [
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.30",
+    "python-multipart>=0.0.9",
+]
 
 [project.scripts]
 risk-inspection = "risk_inspection.cli:main"
@@ -30,7 +35,7 @@ risk-inspection = "risk_inspection.cli:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-risk_inspection = ["default_config.json", "schema/*.sql"]
+risk_inspection = ["default_config.json", "schema/*.sql", "api/static/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -39,6 +39,7 @@ CREATE TABLE IF NOT EXISTS risk_alert (
     risk_description TEXT,
     matched_rules TEXT,
     group_key TEXT,
+    group_id TEXT,
     window_start TEXT,
     window_end TEXT,
     window_total NUMERIC,
@@ -95,6 +96,7 @@ CREATE INDEX IF NOT EXISTS idx_risk_alert_period ON risk_alert(period_type, peri
 CREATE INDEX IF NOT EXISTS idx_risk_alert_unit ON risk_alert(unit_name);
 CREATE INDEX IF NOT EXISTS idx_risk_alert_project ON risk_alert(project_id);
 CREATE INDEX IF NOT EXISTS idx_risk_alert_key ON risk_alert(alert_key);
+CREATE INDEX IF NOT EXISTS idx_risk_alert_group_id ON risk_alert(group_id);
 CREATE INDEX IF NOT EXISTS idx_risk_indicator_run ON risk_indicator(run_id);
 CREATE INDEX IF NOT EXISTS idx_risk_quality_run ON risk_data_quality(run_id);
 CREATE INDEX IF NOT EXISTS idx_risk_quality_detail_run ON risk_data_quality_detail(run_id);

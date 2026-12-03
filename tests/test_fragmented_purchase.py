@@ -574,3 +574,71 @@ def test_group_window_scoped_match_method_and_min_similarity(config) -> None:
     assert len(r3_groups) == 1
     assert r3_groups[0]["project_ids"] == ["R3-1", "R3-2"]
     assert r3_groups[0]["min_similarity"] == 0.85
+
+
+def test_plan_a_groups_merge_overlapping_windows_and_cross_rules_without_duplicates(
+    config,
+) -> None:
+    """方案 A：重叠 6 个月滑窗与跨 R1/R3 命中合并为唯一零星采购组，0 重复且精确回填 group_id。"""
+
+    records = [
+        make_small(
+            project_id="P1",
+            unit="广州供电局",
+            name="办公用品采购",
+            category="货物",
+            budget="25000",
+            deal="20000",
+            notice=datetime(2025, 1, 10),
+            supplier="供应商甲",
+            code="C1",
+        ),
+        make_small(
+            project_id="P2",
+            unit="广州供电局",
+            name="办公用品采购",
+            category="货物",
+            budget="25000",
+            deal="20000",
+            notice=datetime(2025, 3, 10),
+            supplier="供应商甲",
+            code="C1",
+        ),
+        make_small(
+            project_id="P3",
+            unit="广州供电局",
+            name="办公用品采购",
+            category="货物",
+            budget="25000",
+            deal="20000",
+            notice=datetime(2025, 6, 10),
+            supplier="供应商甲",
+            code="C1",
+        ),
+        make_small(
+            project_id="P4",
+            unit="广州供电局",
+            name="办公用品采购",
+            category="货物",
+            budget="25000",
+            deal="20000",
+            notice=datetime(2025, 8, 10),
+            supplier="供应商乙",
+            code="C2",
+        ),
+    ]
+    alerts, groups, _ = run_rule(records, config)
+    assert len(alerts) == 4
+    # P1/P2/P3 同命中 R1+R3，且 (P1,P2,P3) 与 (P2,P3,P4) 滑窗重叠 → 合为唯一 1 组
+    assert len(groups) == 1
+    grp = groups[0]
+    assert grp["group_id"] == "GRP-0001"
+    assert grp["rules"] == ["R1", "R3"]
+    assert grp["matched_rules"] == "R1,R3"
+    assert grp["categories"] == ["货物"]
+    assert grp["project_ids"] == ["P1", "P2", "P3", "P4"]
+    assert grp["project_count"] == 4
+    assert grp["total"] == Decimal("80000")
+    assert grp["peak_window_total"] == Decimal("60000")
+    assert grp["peak_window_count"] == 3
+    assert all(a.group_id == "GRP-0001" for a in alerts)

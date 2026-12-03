@@ -41,6 +41,7 @@ class SqliteAlertSink:
                 "unit_type": "TEXT",
                 "matched_rules": "TEXT",
                 "group_key": "TEXT",
+                "group_id": "TEXT",
                 "window_start": "TEXT",
                 "window_end": "TEXT",
                 "window_total": "NUMERIC",
@@ -139,10 +140,10 @@ class SqliteAlertSink:
                         period_type, period_key, business_date, unit_name, unit_type,
                         project_id, project_name, category, supplier_name, supplier_code,
                         budget_amount, deal_amount, risk_description, matched_rules,
-                        group_key, window_start, window_end, window_total,
+                        group_key, group_id, window_start, window_end, window_total,
                         window_project_count, related_project_ids, evidence_json,
                         severity, status, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         alert_id,
@@ -166,6 +167,7 @@ class SqliteAlertSink:
                         alert.risk_description,
                         alert.matched_rules,
                         alert.group_key,
+                        alert.group_id,
                         _timestamp(alert.window_start),
                         _timestamp(alert.window_end),
                         _amount(alert.window_total),

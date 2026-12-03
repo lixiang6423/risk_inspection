@@ -24,6 +24,7 @@ from ..config import FragmentedPurchaseConfig
 from ..models import (
     DataQualityDetail,
     DataQualityIssue,
+    ProgressCallback,
     RiskAlert,
     SmallPurchaseRecord,
 )
@@ -195,6 +196,7 @@ def analyze_fragmented_purchases(
     matcher: SemanticMatcher | None = None,
     supplier_code_map: dict[str, str] | None = None,
     details_out: list[DataQualityDetail] | None = None,
+    on_progress: ProgressCallback | None = None,
 ) -> tuple[list[RiskAlert], list[dict[str, Any]], list[DataQualityIssue]]:
     """计算疑点零星采购项目。
 
@@ -264,13 +266,22 @@ def analyze_fragmented_purchases(
         record.match_method = "exact" if exact else "raw"
         record.match_score = 1.0 if exact else None
 
+    if on_progress is not None:
+        on_progress(
+            "SEMANTIC_NAMING",
+            50,
+            "规则去噪与精确词典匹配完成",
+            {"small_records": len(records)},
+        )
+
     # 第 2 层：对未精确命中词典的非泛化记录，按类别匹配标准标的向量原型库
     if matcher is not None and matcher.enabled:
         by_category: dict[str, list[SmallPurchaseRecord]] = {}
         for record in records:
             if record.match_method == "raw" and id(record) not in generic_ids:
                 by_category.setdefault(record.category, []).append(record)
-        for category, bucket in by_category.items():
+        cat_items = list(by_category.items())
+        for idx_cat, (category, bucket) in enumerate(cat_items, start=1):
             proto_hits = matcher.match_prototypes(
                 [r.extracted_name for r in bucket if r.extracted_name],
                 category,
@@ -282,6 +293,14 @@ def analyze_fragmented_purchases(
                     record.canonical_name = label
                     record.match_method = "prototype"
                     record.match_score = score
+            if on_progress is not None:
+                pct = 55 + int(17 * idx_cat / max(len(cat_items), 1))
+                on_progress(
+                    "SEMANTIC_NAMING",
+                    pct,
+                    f"已完成“{category}”语义原型匹配（{len(bucket)} 条）",
+                    {"semantic_category": category, "semantic_batch": len(bucket)},
+                )
 
     all_matches: list[_Match] = []
 
@@ -397,6 +416,13 @@ def analyze_fragmented_purchases(
             )
 
     # R3：同单位 + 同成交供应商 + 名称相似簇（≥2 笔，支持同名供应商信用代码回填）
+    if on_progress is not None:
+        on_progress(
+            "FRAGMENTED_RULE",
+            78,
+            "R0/R1/R2 滑窗规则计算完成，正在执行 R3 同供应商聚类",
+            {"r012_matches": len(all_matches)},
+        )
     code_map = (
         supplier_code_map
         if supplier_code_map is not None
@@ -538,10 +564,12 @@ def analyze_fragmented_purchases(
         entry["matches"].append(match)
 
     alerts: list[RiskAlert] = []
-    group_rows: dict[str, dict[str, Any]] = {}
+    raw_windows: dict[str, dict[str, Any]] = {}
+    records_by_pid: dict[str, SmallPurchaseRecord] = {}
     for alert_key, entry in by_project.items():
         record: SmallPurchaseRecord = entry["record"]
         display_id = _display_id(record)
+        records_by_pid[display_id] = record
         matches: list[_Match] = entry["matches"]
         primary = sorted(
             matches,
@@ -606,7 +634,7 @@ def analyze_fragmented_purchases(
                 f"{match.rule}|{match.group_key}|"
                 f"{match.window_start.isoformat()}|{match.window_end.isoformat()}"
             )
-            row = group_rows.get(row_key)
+            row = raw_windows.get(row_key)
             if row is None:
                 row = {
                     "unit": record.unit,
@@ -621,13 +649,134 @@ def analyze_fragmented_purchases(
                     "total": match.total,
                     "project_ids": set(),
                 }
-                group_rows[row_key] = row
-            row["project_ids"].update(_display_id(item) for item in match.records)
+                raw_windows[row_key] = row
+            for item in match.records:
+                pid = _display_id(item)
+                records_by_pid.setdefault(pid, item)
+                row["project_ids"].add(pid)
 
-    for row in group_rows.values():
-        row["project_ids"] = sorted(row["project_ids"])
-        row["project_count"] = len(row["project_ids"])
+    merged_groups = _merge_window_groups(
+        list(raw_windows.values()), records_by_pid
+    )
+    pid_to_group_id = {
+        pid: grp["group_id"]
+        for grp in merged_groups
+        for pid in grp["project_ids"]
+    }
+    for alert in alerts:
+        gid = pid_to_group_id.get(alert.project_id, "")
+        alert.group_id = gid
+        alert.evidence["group_id"] = gid
 
+    if on_progress is not None:
+        on_progress(
+            "FRAGMENTED_RULE",
+            85,
+            f"疑点零星采购检测完成（命中 {len(alerts)} 条，{len(merged_groups)} 组）",
+            {"fragmented_alerts": len(alerts), "group_count": len(merged_groups)},
+        )
     if details_out is not None:
         details_out.extend(quality.details())
-    return alerts, list(group_rows.values()), quality.issues()
+    return alerts, merged_groups, quality.issues()
+
+
+def _merge_window_groups(
+    windows: list[dict[str, Any]],
+    records_by_pid: dict[str, SmallPurchaseRecord],
+) -> list[dict[str, Any]]:
+    """方案 A：将同单位内共享项目的重叠窗口及跨规则命中合并为互不重叠的「疑点零星采购组」。"""
+
+    if not windows:
+        return []
+
+    parent = list(range(len(windows)))
+
+    def find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def union(a: int, b: int) -> None:
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    seen_unit_pid: dict[tuple[str, str], int] = {}
+    for idx, win in enumerate(windows):
+        unit = win["unit"]
+        for pid in win["project_ids"]:
+            key = (unit, pid)
+            if key in seen_unit_pid:
+                union(seen_unit_pid[key], idx)
+            else:
+                seen_unit_pid[key] = idx
+
+    components: dict[int, list[dict[str, Any]]] = {}
+    for idx, win in enumerate(windows):
+        components.setdefault(find(idx), []).append(win)
+
+    merged: list[dict[str, Any]] = []
+    for sub_wins in components.values():
+        unit = sub_wins[0]["unit"]
+        pids = sorted({pid for w in sub_wins for pid in w["project_ids"]})
+        comp_records = [records_by_pid[pid] for pid in pids if pid in records_by_pid]
+        peak = max(
+            sub_wins,
+            key=lambda w: (
+                w["total"],
+                len(w["project_ids"]),
+                w["rule"] != "R0",
+                w["window_start"],
+            ),
+        )
+        rules = sorted({w["rule"] for w in sub_wins})
+        categories = sorted({r.category for r in comp_records if r.category})
+        suppliers = sorted({r.supplier_name for r in comp_records if r.supplier_name})
+        deal_total = sum((r.deal_amount or Decimal(0)) for r in comp_records)
+        budget_total = sum((r.budget_amount or Decimal(0)) for r in comp_records)
+        notice_dates = [r.notice_time for r in comp_records if r.notice_time is not None]
+        date_start = min(notice_dates) if notice_dates else peak["window_start"]
+        date_end = max(notice_dates) if notice_dates else peak["window_end"]
+        supplier_name = (
+            suppliers[0]
+            if len(suppliers) == 1
+            else (peak["supplier_name"] or "")
+        )
+
+        merged.append(
+            {
+                "unit": unit,
+                "rule": peak["rule"],
+                "rules": rules,
+                "matched_rules": ",".join(rules),
+                "categories": categories,
+                "group_key": peak["group_key"],
+                "item_name": peak["item_name"],
+                "supplier_name": supplier_name,
+                "suppliers": suppliers,
+                "supplier_count": len(suppliers),
+                "match_method": peak["match_method"],
+                "min_similarity": peak["min_similarity"],
+                "date_start": date_start,
+                "date_end": date_end,
+                "window_start": peak["window_start"],
+                "window_end": peak["window_end"],
+                "peak_window_start": peak["window_start"],
+                "peak_window_end": peak["window_end"],
+                "peak_window_total": peak["total"],
+                "peak_window_count": len(peak["project_ids"]),
+                "window_count": len(sub_wins),
+                "total": deal_total,
+                "budget_total": budget_total,
+                "project_ids": pids,
+                "project_count": len(pids),
+            }
+        )
+
+    merged.sort(
+        key=lambda g: (-g["total"], g["unit"], g["item_name"], g["date_start"])
+    )
+    for idx, grp in enumerate(merged, start=1):
+        grp["group_id"] = f"GRP-{idx:04d}"
+    return merged

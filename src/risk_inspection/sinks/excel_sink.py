@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 from datetime import date, datetime
 from decimal import Decimal
@@ -53,21 +54,39 @@ class ExcelReportSink:
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
 
-    def write(self, result: AnalysisResult) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+    @classmethod
+    def build_workbook(cls, result: AnalysisResult) -> Workbook:
         workbook = Workbook()
         workbook.remove(workbook.active)
 
-        self._write_indicators(workbook, result)
-        self._write_should_tender(workbook, result)
-        self._write_fragmented(workbook, result)
-        self._write_groups(workbook, result)
-        self._write_names(workbook, result)
-        self._write_quality(workbook, result)
-        self._write_quality_detail(workbook, result)
-        self._write_run_info(workbook, result)
+        cls._write_indicators(workbook, result)
+        cls._write_should_tender(workbook, result)
+        cls._write_fragmented(workbook, result)
+        cls._write_groups(workbook, result)
+        cls._write_names(workbook, result)
+        cls._write_quality(workbook, result)
+        cls._write_quality_detail(workbook, result)
+        cls._write_run_info(workbook, result)
+        return workbook
 
-        workbook.save(self.path)
+    @classmethod
+    def render_bytes(cls, result: AnalysisResult) -> bytes:
+        workbook = cls.build_workbook(result)
+        buffer = io.BytesIO()
+        try:
+            workbook.save(buffer)
+            return buffer.getvalue()
+        finally:
+            workbook.close()
+            buffer.close()
+
+    def write(self, result: AnalysisResult) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        workbook = self.build_workbook(result)
+        try:
+            workbook.save(self.path)
+        finally:
+            workbook.close()
 
     @staticmethod
     def _write_indicators(workbook: Workbook, result: AnalysisResult) -> None:
@@ -136,6 +155,7 @@ class ExcelReportSink:
     def _write_fragmented(workbook: Workbook, result: AnalysisResult) -> None:
         headers = [
             "预警编号",
+            "所属分组编号",
             "期间",
             "承办单位",
             "申请编号",
@@ -156,6 +176,7 @@ class ExcelReportSink:
         rows = [
             [
                 alert.alert_key,
+                alert.group_id,
                 alert.period_key,
                 alert.unit,
                 alert.project_id,
@@ -182,17 +203,23 @@ class ExcelReportSink:
     def _write_groups(workbook: Workbook, result: AnalysisResult) -> None:
         has_period_cols = any("period_project_count" in row for row in result.groups)
         headers = [
+            "分组编号",
             "承办单位",
-            "规则",
-            "分组键",
-            "标的名称",
-            "成交供应商",
+            "项目类别",
+            "命中规则",
+            "零星采购分组主题",
+            "涉及供应商",
             "匹配方式",
             "最低相似度",
-            "窗口开始",
-            "窗口结束（不含）",
-            "成交金额合计（元）",
-            "项目数",
+            "时间跨度开始",
+            "时间跨度结束",
+            "整组项目数",
+            "整组成交合计（元）",
+            "整组概算合计（元）",
+            "峰值6月窗口开始",
+            "峰值6月窗口结束（不含）",
+            "峰值窗口金额（元）",
+            "峰值窗口笔数",
         ]
         if has_period_cols:
             headers.extend(["本期项目数", "本期成交金额（元）"])
@@ -201,26 +228,49 @@ class ExcelReportSink:
         rows = []
         for row in sorted(
             result.groups,
-            key=lambda item: (item["unit"], item["rule"], -item["total"]),
+            key=lambda item: (-item.get("total", 0), item.get("unit", ""), item.get("group_id", "")),
         ):
+            suppliers = row.get("suppliers") or (
+                [row["supplier_name"]] if row.get("supplier_name") else []
+            )
+            supplier_display = (
+                suppliers[0]
+                if len(suppliers) == 1
+                else (f"{suppliers[0]} 等{len(suppliers)}家" if suppliers else "")
+            )
+            categories = row.get("categories") or []
+            rules_text = row.get("matched_rules") or row.get("rule", "")
+            peak_start = row.get("peak_window_start") or row.get("window_start")
+            peak_end = row.get("peak_window_end") or row.get("window_end")
+            peak_total = row.get("peak_window_total")
+            if peak_total is None:
+                peak_total = row.get("total")
+            peak_count = row.get("peak_window_count") or row.get("project_count")
+
             line = [
-                row["unit"],
-                row["rule"],
-                row["group_key"],
-                row["item_name"],
-                row["supplier_name"],
+                row.get("group_id", ""),
+                row.get("unit", ""),
+                "、".join(categories),
+                rules_text,
+                row.get("item_name", ""),
+                supplier_display,
                 row.get("match_method", ""),
                 row.get("min_similarity"),
-                row["window_start"],
-                row["window_end"],
-                row["total"],
-                row["project_count"],
+                row.get("date_start") or row.get("window_start"),
+                row.get("date_end") or row.get("window_end"),
+                row.get("project_count"),
+                row.get("total"),
+                row.get("budget_total"),
+                peak_start,
+                peak_end,
+                peak_total,
+                peak_count,
             ]
             if has_period_cols:
                 line.extend(
                     [row.get("period_project_count"), row.get("period_total")]
                 )
-            line.append("、".join(row["project_ids"]))
+            line.append("、".join(row.get("project_ids", [])))
             rows.append(line)
         ExcelReportSink._add_sheet(workbook, "疑点分组", headers, rows)
 
@@ -397,3 +447,9 @@ class ExcelReportSink:
             return 0
         text = str(value)
         return sum(2 if ord(char) > 127 else 1 for char in text)
+
+
+def render_excel_bytes(result: AnalysisResult) -> bytes:
+    """在内存中渲染 8-Sheet Excel 报告字节流，不写磁盘。"""
+
+    return ExcelReportSink.render_bytes(result)

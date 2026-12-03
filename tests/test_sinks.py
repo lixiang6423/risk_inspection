@@ -262,14 +262,19 @@ def test_excel_sink_rounding_half_up_and_quality_type(tmp_path: Path) -> None:
     try:
         assert workbook["应招未招明细"]["I2"].value == 1.01
         assert workbook["应招未招明细"]["I2"].number_format == "0.00"
-        assert workbook["疑点分组"]["G2"].number_format == "0.00"
-        assert workbook["疑点分组"]["J2"].number_format == "0.00"
+        group_headers = [c.value for c in workbook["疑点分组"][1]]
+        assert "分组编号" in group_headers
+        assert "所属分组编号" in [c.value for c in workbook["疑点明细"][1]]
+        sim_col = group_headers.index("最低相似度") + 1
+        total_col = group_headers.index("整组成交合计（元）") + 1
+        assert workbook["疑点分组"].cell(row=2, column=sim_col).number_format == "0.00"
+        assert workbook["疑点分组"].cell(row=2, column=total_col).number_format == "0.00"
         assert workbook["数据质量"]["B1"].value == "问题类别"
         assert workbook["数据质量"]["B2"].value == "数据异常"
         assert workbook["名称提取"]["B1"].value == "承办单位"
         assert workbook["名称提取"]["C1"].value == "期间"
         assert workbook["名称提取"]["H1"].value == "匹配方式"
-        assert "本期项目数" in [c.value for c in workbook["疑点分组"][1]]
+        assert "本期项目数" in group_headers
         snapshot_val = workbook["运行信息"]["B11"].value
         assert isinstance(snapshot_val, str)
         assert len(snapshot_val) <= 32767

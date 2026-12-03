@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import re
 import uuid
+from dataclasses import replace
 from datetime import datetime
+from decimal import Decimal
+from typing import Any
 
 from .aggregation import build_indicators
 from .cleaning import (
@@ -12,24 +16,59 @@ from .cleaning import (
     clean_small_purchase_records,
 )
 from .config import AppConfig
-from .models import AnalysisResult, DataQualityDetail, DataQualityIssue, RunMeta
+from .models import (
+    AnalysisResult,
+    DataQualityDetail,
+    DataQualityIssue,
+    ProgressCallback,
+    RunMeta,
+)
 from .rules.engine import RuleEngine
 from .sinks.base import AlertSink
 from .sources.base import DataSource
 
 
-def analyze(config: AppConfig, source: DataSource) -> AnalysisResult:
+def _safe_emit(
+    on_progress: ProgressCallback | None,
+    stage: str,
+    progress: int,
+    message: str,
+    metrics: dict[str, Any] | None = None,
+) -> None:
+    if on_progress is None:
+        return
+    try:
+        on_progress(stage, progress, message, metrics)
+    except Exception:  # pragma: no cover - 回调异常不影响规则计算主流程
+        pass
+
+
+def analyze(
+    config: AppConfig,
+    source: DataSource,
+    *,
+    on_progress: ProgressCallback | None = None,
+    run_id: str | None = None,
+) -> AnalysisResult:
     """执行完整分析，不写输出。"""
 
     started_at = datetime.now()
-    run_id = f"{started_at:%Y%m%d-%H%M%S}-{uuid.uuid4().hex[:6]}"
+    actual_run_id = run_id or f"{started_at:%Y%m%d-%H%M%S}-{uuid.uuid4().hex[:6]}"
     meta = RunMeta(
-        run_id=run_id,
+        run_id=actual_run_id,
         started_at=started_at,
         config_snapshot=config.raw,
     )
 
+    _safe_emit(on_progress, "LOADING_EXCEL", 5, "正在读取项目台账", None)
     ledger_result = source.load_project_ledger()
+    _safe_emit(
+        on_progress,
+        "LOADING_EXCEL",
+        15,
+        f"项目台账读取完成（{ledger_result.total_rows} 行），正在读取零星采购明细",
+        {"project_ledger_rows": ledger_result.total_rows},
+    )
     small_result = source.load_small_purchases()
     meta.source_files = {
         "project_ledger": ledger_result.source_file,
@@ -39,6 +78,16 @@ def analyze(config: AppConfig, source: DataSource) -> AnalysisResult:
         "project_ledger": ledger_result.total_rows,
         "small_purchase": small_result.total_rows,
     }
+    _safe_emit(
+        on_progress,
+        "LOADING_EXCEL",
+        25,
+        f"台账数据读取完成（项目台账 {ledger_result.total_rows} 行，零星采购 {small_result.total_rows} 行）",
+        {
+            "project_ledger_rows": ledger_result.total_rows,
+            "small_purchase_rows": small_result.total_rows,
+        },
+    )
 
     quality_details: list[DataQualityDetail] = []
     deduped_ledger, effective_ledger, ledger_clean_issues = clean_project_ledger_records(
@@ -48,14 +97,31 @@ def analyze(config: AppConfig, source: DataSource) -> AnalysisResult:
     valid_small, small_issues = clean_small_purchase_records(
         small_result.records, config.fragmented, details_out=quality_details
     )
+    _safe_emit(
+        on_progress,
+        "CLEANING",
+        35,
+        f"数据清洗与去重完成（有效项目台账 {len(effective_ledger)} 条，有效零星采购 {len(valid_small)} 条）",
+        {
+            "valid_ledger_rows": len(effective_ledger),
+            "valid_ledger_deduped": len(deduped_ledger),
+            "valid_small_rows": len(valid_small),
+        },
+    )
 
     engine = RuleEngine(config)
+    wrapped_cb: ProgressCallback | None = (
+        (lambda stg, pct, msg, met: _safe_emit(on_progress, stg, pct, msg, met))
+        if on_progress is not None
+        else None
+    )
     rule_result = engine.analyze(
         deduped_ledger,
         valid_small,
         supplier_code_map=full_supplier_code_map,
         project_deduplicated=True,
         details_out=quality_details,
+        on_progress=wrapped_cb,
     )
 
     should_tender_alerts = [
@@ -120,6 +186,14 @@ def analyze(config: AppConfig, source: DataSource) -> AnalysisResult:
         for record in valid_small
     ]
 
+    _safe_emit(
+        on_progress,
+        "AGGREGATING",
+        95,
+        f"核心指标聚合完成（指标 {len(indicators)} 项，名称样本 {len(name_samples)} 条）",
+        {"indicator_count": len(indicators), "name_sample_count": len(name_samples)},
+    )
+
     return AnalysisResult(
         run=meta,
         alerts=rule_result.alerts,
@@ -127,6 +201,105 @@ def analyze(config: AppConfig, source: DataSource) -> AnalysisResult:
         quality=quality,
         quality_details=quality_details,
         groups=rule_result.groups,
+        name_samples=name_samples,
+    )
+
+
+def filter_result(
+    result: AnalysisResult, period: str | None, unit: str | None
+) -> AnalysisResult:
+    """按期间（YYYY 或 YYYY-MM）与单位联动过滤分析结果。"""
+
+    if not period and not unit:
+        return result
+
+    alerts = result.alerts
+    indicators = result.indicators
+    groups = result.groups
+    name_samples = result.name_samples
+
+    if period:
+        if re.fullmatch(r"\d{4}", period):
+            alerts = [alert for alert in alerts if alert.business_date.year == int(period)]
+            indicators = [
+                indicator
+                for indicator in indicators
+                if (indicator.period_type == "YEAR" and indicator.period_key == period)
+                or (
+                    indicator.period_type == "MONTH"
+                    and indicator.period_key.startswith(f"{period}-")
+                )
+            ]
+            name_samples = [
+                row
+                for row in name_samples
+                if str(row.get("period_key", "")).startswith(f"{period}-")
+            ]
+        elif re.fullmatch(r"\d{4}-\d{2}", period):
+            month = int(period.split("-")[1])
+            if not 1 <= month <= 12:
+                raise ValueError("--period 月份必须在 01~12 之间")
+            alerts = [
+                alert
+                for alert in alerts
+                if alert.business_date.strftime("%Y-%m") == period
+            ]
+            indicators = [
+                indicator
+                for indicator in indicators
+                if indicator.period_type == "MONTH" and indicator.period_key == period
+            ]
+            name_samples = [
+                row for row in name_samples if row.get("period_key") == period
+            ]
+        else:
+            raise ValueError("--period 格式应为 YYYY 或 YYYY-MM")
+
+    if unit:
+        alerts = [alert for alert in alerts if alert.unit == unit]
+        indicators = [indicator for indicator in indicators if indicator.unit == unit]
+        name_samples = [row for row in name_samples if row.get("unit") == unit]
+
+    alert_by_id = {
+        alert.project_id: alert
+        for alert in alerts
+        if alert.rule_code == "FRAGMENTED_PURCHASE"
+    }
+    filtered_groups: list[dict[str, Any]] = []
+    for row in groups:
+        if unit and row.get("unit") != unit:
+            continue
+        overlap_ids = [
+            pid for pid in row.get("project_ids", []) if pid in alert_by_id
+        ]
+        if not overlap_ids:
+            continue
+        updated = dict(row)
+        if period:
+            updated["period_project_count"] = len(overlap_ids)
+            updated["period_total"] = sum(
+                (alert_by_id[pid].deal_amount or Decimal(0)) for pid in overlap_ids
+            )
+        filtered_groups.append(updated)
+    groups = filtered_groups
+
+    run = replace(
+        result.run,
+        alert_count=len(alerts),
+        project_ledger_alert_count=sum(
+            1 for alert in alerts if alert.rule_code == "SHOULD_TENDER"
+        ),
+        fragmented_alert_count=sum(
+            1 for alert in alerts if alert.rule_code == "FRAGMENTED_PURCHASE"
+        ),
+    )
+    return AnalysisResult(
+        run=run,
+        alerts=alerts,
+        indicators=indicators,
+        quality=result.quality,
+        quality_details=result.quality_details,
+        groups=groups,
         name_samples=name_samples,
     )
 

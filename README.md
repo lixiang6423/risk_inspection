@@ -124,8 +124,8 @@ PYTHONPATH=src python -m risk_inspection analyze ...
 
 - `指标汇总`：5 项指标，按月/年、单位/合计
 - `应招未招明细`：命中项目及风险描述
-- `疑点明细`：命中项目、标的名称、命中规则、窗口、关联项目数
-- `疑点分组`：按单位+标的/供应商+窗口聚合（带 `--period` 过滤时保留完整 6 个月窗口作为拆单证据，并补充 `本期项目数`、`本期成交金额（元）`），同时输出 `匹配方式` 与 `最低相似度`
+- `疑点明细`：命中项目、所属分组编号（`GRP-XXXX`）、标的名称、命中规则、窗口、关联项目数
+- `疑点分组`：按项目关联图将共享零星采购的重叠窗口与跨 R0/R1/R2/R3 命中合并为互不重叠的「疑点零星采购组」（唯一 `分组编号`、整组去重项目数/成交与概算合计、涉及供应商与类别、峰值 6 个月窗口证据；带 `--period` 时补充 `本期项目数`、`本期成交金额（元）`）
 - `名称提取`：全部有效记录的单位、期间、提取名称、归一名称、匹配方式和相似度，便于人工核对和补充同义词
 - `数据质量`：按 `数据异常`、`规则排除`、`数据补全`、`规则提示` 分类汇总原因、数量和样例
 - `数据质量明细`：逐行记录被排除、补全、去重或金额量级异常的台账行号、编号、单位、状态与具体说明
@@ -177,13 +177,261 @@ PYTHONPATH=src python -m risk_inspection analyze ...
 
 金额字段在 MySQL/PostgreSQL/Oracle 建议使用 `DECIMAL(18,2)` / `NUMBER(18,2)`，时间字段使用对应数据库的 `TIMESTAMP`。
 
+## HTTP API 计算组件模式
+
+本项目可作为无落库、纯内存计算组件挂载到业务后端，支持上传 Excel 触发分析、实时获取阶段进度（轮询 / SSE / Webhook）并直接返回结构化结果或流式 Excel 报告；同时内置了纯原生 HTML/CSS/JS 前端测试控制台。
+
+```bash
+# 安装 API 依赖
+python -m pip install -e ".[api]"
+
+# 启动 HTTP 服务（控制台：http://127.0.0.1:8000/ ；Swagger：http://127.0.0.1:8000/docs）
+python -m risk_inspection serve --host 0.0.0.0 --port 8000 --upload-dir output/uploads
+```
+
+### `serve` 启动参数
+
+| 参数 | 默认值 | 说明 |
+|---|---|---|
+| `--host` | `0.0.0.0` | HTTP 监听地址 |
+| `--port` | `8000` | HTTP 监听端口 |
+| `--config` | `None` | 规则配置文件路径（不传则同 `analyze` 自动发现） |
+| `--upload-dir` | `output/uploads` | 上传 Excel 固定槽位目录 |
+| `--ttl` | `1800` | 异步任务结果在内存中保留的秒数 |
+| `--max-workers` | `2` | 后台计算线程池大小 |
+| `--max-cached-tasks` | `20` | 内存中最多保留的终态任务数 |
+| `--reload` | `False` | 开发模式热重载（仅使用默认参数） |
+
+### 内置前端测试控制台与 API 调试台
+
+- 访问 `http://127.0.0.1:8000/`（自动 `307` 重定向至 `/ui/`）即可使用，无需前端构建、无外部 CDN 依赖，内网离线可用。
+- 左侧导航分为**业务巡查**与**研发调试**两组共 6 个页面：
+  - **上传分析**：双列拖拽 `.xlsx` 上传区、固定槽位状态提示、折叠高级选项、8 阶段进度步进器（SSE 实时推送 + 轮询自动降级）。
+  - **结果驾驶舱**：主次 KPI 卡片、SVG 疑点占比环图、R0–R3 分布条形图、Top 单位排名、6 张可筛选分页表格（分组下钻 + 右侧滑出详情抽屉）及 Excel/JSONL 导出。
+  - **任务列表** / **规则配置**：内存任务管理与释放、生效配置只读查看与片段校验。
+  - **API 调试台**：内置全部 19 个 `/api/v1` 端点目录与搜索（含预置 `POST /tasks/json` 示例）、可视化填参、SSE 流式监控、高亮 JSON 检视与一键生成 `curl` / Python (`httpx`) / Java (`RestTemplate`) 代码。
+  - **请求历史**：保留最近 50 条接口调用，点击可抽屉查看响应详情并支持一键回填到 API 调试台重放。
+
+### 上传临时文件管理策略
+
+- 组件在 `--upload-dir` 仅维护两份固定槽位文件：`project_ledger.xlsx` 与 `small_purchase.xlsx`（外加 `metadata.json`）。
+- 仅在用户上传对应类型的 Excel 时通过临时文件原子替换（`os.replace`）更新槽位；分析完成后或调用 `DELETE /api/v1/tasks/{task_id}` 释放内存结果时均**保留已上传文件**，且可通过 `reuse_existing=true` 在只重传单表时复用另一张已上传台账。
+- 分析结果**不落库到 `risk.db`**，由调用方（主业务后端）拉取或通过 Webhook 接收后自行入库。
+
+### 核心架构与约定
+
+| 项目 | 约定 |
+|---|---|
+| **服务框架** | FastAPI + Uvicorn（接口前缀 `/api/v1`） |
+| **文档与控制台** | Swagger UI：`/docs`；OpenAPI：`/openapi.json`；内置控制台：`/ui/`（`/` 307 重定向） |
+| **鉴权与跨域** | **无鉴权**（面向可信内网后端直连）；已启用 `CORSMiddleware` |
+| **内存托管策略** | **不读写 `risk.db`**；结果暂存于进程内存并按 TTL 自动回收（默认 `1800s`，最多保留 `20` 个终态任务），由主业务后端拉取后自行持久化，也可调用 `DELETE` 立即释放 |
+| **`task_id` 别名** | 所有路径中的 `{task_id}` 均支持传入 `latest`，自动解析为内存中最近创建的任务 |
+
+#### 统一响应信封与分页结构
+
+除文件导出（`exports/excel`、`exports/jsonl`）与 SSE 事件流（`events`）外，全部接口返回统一信封与分页结构：
+
+```json
+// 统一响应信封
+{ "code": 0, "message": "ok", "data": {} }
+
+// 分页结构（data 内）
+{ "items": [], "total": 1941, "page": 1, "page_size": 20, "total_pages": 98 }
+```
+
+#### 业务错误码
+
+| `code` | HTTP 状态码 | 含义 | 常见触发场景 |
+| :---: | :---: | :--- | :--- |
+| `0` | `200` / `202` | 成功 | 同步计算返回 `200`，异步提交返回 `202` |
+| `40001` | `400` | 请求参数校验失败 | 未传有效数据源、`period` 格式非法、无效枚举（`sort_by`/`sections`）、`callback_url` 非 `http(s)://` |
+| `40002` | `400` | 文件或配置校验失败 | 上传非 `.xlsx` 文件、文件内容为空或损坏、缺失必填表头、`config_override` 非法 |
+| `40401` | `404` | 资源不存在或已过期 | `task_id` 不存在、超过 TTL 已回收、已被 `DELETE` 释放、或 `latest` 无可用任务 |
+| `40901` | `409` | 任务状态冲突 | 任务仍在 `QUEUED`/`RUNNING` 时请求 `/result`、`/exports/*` 或 `DELETE`（`data` 附当前进度） |
+| `50000` | `500` | 服务端内部异常 | 规则执行或未预期系统错误 |
+
+### 实时进度模型与 3 种追踪方式
+
+#### 8 阶段进度模型
+
+| `stage` | `progress` | `stage_label` | 典型附带 `metrics` |
+| :--- | :---: | :--- | :--- |
+| `QUEUED` | `0` | 任务已入队，等待执行 | — |
+| `LOADING_EXCEL` | `5 → 15 → 25` | 读取台账数据 | `project_ledger_rows`、`small_purchase_rows` |
+| `CLEANING` | `35` | 数据清洗与去重 | `valid_ledger_rows`、`valid_ledger_deduped`、`valid_small_rows` |
+| `SHOULD_TENDER` | `45` | 应招未招规则检测 | `should_tender_alerts` |
+| `SEMANTIC_NAMING` | `50 → 72` | 标的名称提取与语义向量归一 | `small_records`、`semantic_category`、`semantic_batch` |
+| `FRAGMENTED_RULE` | `78 → 85` | 疑点零星采购滑窗与聚类 | `r012_matches`、`fragmented_alerts`、`group_count` |
+| `AGGREGATING` | `95` | 月度/年度核心指标聚合 | `indicator_count`、`name_sample_count` |
+| `SUCCESS` / `FAILED` | `100` / 停在失败阶段 | 分析完成 / 分析失败 | 完整核心计数字段 + `elapsed_ms` |
+
+1. **轮询（`GET /api/v1/tasks/{task_id}/progress`）**：返回 `task_id`、`status`、`progress`、`stage`、`stage_label`、`message`、`metrics`、`stage_history`、`source_files`、`period`、`unit`、`callback_status`、`started_at`、`updated_at`、`finished_at`、`elapsed_ms`、`error_message`。
+2. **SSE 实时推送（`GET /api/v1/tasks/{task_id}/events`）**：`Content-Type: text/event-stream`（已设置 `Cache-Control: no-cache`、`X-Accel-Buffering: no`）。阶段变更推送 `event: progress`；终态推送 `event: done` 后关闭；每 15 秒无变化发送 `: keep-alive`（若用 Nginx 反代建议关闭 `proxy_buffering`）。
+3. **Webhook 回调（`callback_url`）**：终态时后台自动 `POST callback_url`，失败（非 2xx 或网络异常）重试 2 次（共 3 次，间隔 `0.5s`/`1.5s`，每次超时 `10s`），进度对象 `callback_status` 依次为 `PENDING` → `DELIVERED`/`FAILED`。回调 JSON 含 `task_id`、`status`、`progress`、`stage`、`message`、`error_message`、`result_url`、`excel_url`、`summary`；若开启 `callback_include_result=true` 且成功则额外附带 `result`。
+
+### 接口详单（共 19 个端点，前缀 `/api/v1`）
+
+#### 1. 任务触发与生命周期（6 个）
+
+| 方法与路径 | 说明 | 核心参数 |
+|---|---|---|
+| `POST /api/v1/tasks` | 上传 Excel 触发分析（`multipart/form-data`） | 文件：`project_ledger` / `small_purchase`（`.xlsx`，至少一个或开启复用）；表单：`reuse_existing` (`false`)、`async_mode` (`true`)、`keep_in_memory` (`false`)、`period`、`unit`、`use_semantic`、`config_override`（JSON 串）、`callback_url`、`callback_include_result` (`false`)、`sections`（同步裁剪） |
+| `POST /api/v1/tasks/json` | 推送 JSON 台账数组触发分析（`application/json`） | `project_ledger[]`、`small_purchase[]`（支持英文模型字段或配置中文表头名）；`async_mode`（**默认 `false`**）、其余字段同上（`config_override` 为对象） |
+| `GET /api/v1/tasks` | 分页查看内存中的任务列表 | Query：`status`（`QUEUED`/`RUNNING`/`SUCCESS`/`FAILED`）、`page` (`1`)、`page_size` (`20`，上限 `200`) |
+| `GET /api/v1/tasks/{task_id}/progress` | 轮询单任务进度（支持 `latest`） | 返回单任务实时进度与 `stage_history` |
+| `GET /api/v1/tasks/{task_id}/events` | SSE 实时进度事件流（支持 `latest`） | 终态推送 `done` 并自动关闭连接 |
+| `DELETE /api/v1/tasks/{task_id}` | 释放内存中缓存的任务结果 | 运行中返回 `40901`；不删除已保存的上传槽位文件 |
+
+#### 2. 结构化结果拉取（7 个，均支持 `task_id=latest`）
+
+| 方法与路径 | 说明 | Query 参数与返回说明 |
+|---|---|---|
+| `GET /api/v1/tasks/{task_id}/result` | 一次性拉取主结果 | `sections`（逗号分隔 `summary,indicators,alerts,groups,quality,quality_details,name_samples` 或 `all`，默认不含后两项大数组）、`period`、`unit`。`summary` 含 `kpis`、`by_rule`、`by_sub_rule`（`R0~R3`）、`top_units` |
+| `GET /api/v1/tasks/{task_id}/indicators` | 分页拉取 5 项核心指标 | `indicator_code`、`period_type`（`MONTH`/`YEAR`）、`period_key`、`unit`、`include_total` (`true`)、`page` (`1`)、`page_size` (`50`，上限 `500`) |
+| `GET /api/v1/tasks/{task_id}/alerts` | 分页拉取预警明细 | `rule_code`、`sub_rule`、`unit`、`period`、`category`、`group_id`、`group_key`、`supplier`（模糊）、`keyword`、`sort_by`（`business_date`/`deal_amount`/`budget_amount`/`window_total`）、`sort_order`（`desc`/`asc`）、`page` (`1`)、`page_size` (`20`，上限 `200`) |
+| `GET /api/v1/tasks/{task_id}/groups` | 分页拉取疑点零星采购分组 | `unit`、`category`（`货物`/`服务`/`工程`）、`rule`（`R0~R3`）、`match_method`、`min_total`、`period`、`keyword`、`include_projects` (`false`，内嵌组内零星采购明细)、`sort_by`（`total`/`peak_window_total`/`project_count`/`window_start`）、`sort_order`、`page` (`1`)、`page_size` (`20`，上限 `200`) |
+| `GET /api/v1/tasks/{task_id}/quality` | 获取数据质量汇总 | `source_name`、`issue_type`、`include_details` (`false`，为 `true` 时附带 `details`) |
+| `GET /api/v1/tasks/{task_id}/quality/details` | 分页拉取行级质量明细 | `source_name`、`issue_type`、`reason`、`unit`、`keyword`、`page` (`1`)、`page_size` (`50`，上限 `500`) |
+| `GET /api/v1/tasks/{task_id}/name-samples` | 分页拉取名称提取审计 | `unit`、`period`、`category`、`match_method`（`exact`/`prototype`/`raw`）、`canonical_name`、`keyword`、`page` (`1`)、`page_size` (`50`，上限 `500`) |
+
+#### 3. 报告导出与系统运维（6 个）
+
+| 方法与路径 | 说明 | 参数说明 |
+|---|---|---|
+| `GET /api/v1/tasks/{task_id}/exports/excel` | 从内存 `BytesIO` 实时下载 8-Sheet `.xlsx` | Query：`period`、`unit`（动态过滤并组装工作簿） |
+| `GET /api/v1/tasks/{task_id}/exports/jsonl` | 流式下载 `alerts_{task_id}.jsonl` | Query：`period`、`unit`、`rule_code` |
+| `GET /api/v1/health` | 组件探活与状态查看 | 返回 `active_tasks`、`cached_tasks`、`ttl_seconds`、`upload_dir`、`uploads`、`semantic_provider`、`semantic_model` |
+| `GET /api/v1/uploads` | 查看上传槽位文件元信息 | 返回两槽位存在状态、原文件名、字节数与更新时间 |
+| `GET /api/v1/config` | 获取当前服务端生效的默认规则配置 | 返回完整规则配置 JSON（敏感键自动脱敏） |
+| `POST /api/v1/config/validate` | 校验规则配置片段（不落盘） | Body：`{"config": {...}}`，与默认配置深度合并后校验并返回 `{valid, errors, merged_config}` |
+
+### 上游后端对接示例
+
+#### curl（异步上传 / 进度 / SSE / 结果 / 下载 / 释放 / 复用单表）
+
+```bash
+# 1) 异步上传双表触发分析
+curl -s -X POST "http://127.0.0.1:8000/api/v1/tasks" \
+  -F "project_ledger=@data/sample/项目台账_样例.xlsx" \
+  -F "small_purchase=@零星采购台账(3)/零星采购台账/项目查询_零星采购2026-2023.xlsx" \
+  -F "async_mode=true" -F "use_semantic=true"
+
+# 2) 轮询进度 或 订阅 SSE 实时进度流
+curl -s "http://127.0.0.1:8000/api/v1/tasks/<TASK_ID>/progress"
+curl -N "http://127.0.0.1:8000/api/v1/tasks/<TASK_ID>/events"
+
+# 3) 拉取全量结构化结果 / 下载 Excel / 释放内存
+curl -s "http://127.0.0.1:8000/api/v1/tasks/<TASK_ID>/result?sections=all" -o result.json
+curl -f -L "http://127.0.0.1:8000/api/v1/tasks/<TASK_ID>/exports/excel" -o "风险巡查结果.xlsx"
+curl -s -X DELETE "http://127.0.0.1:8000/api/v1/tasks/<TASK_ID>"
+
+# 4) 仅重传零星采购并复用服务端已保存的项目台账槽位
+curl -s -X POST "http://127.0.0.1:8000/api/v1/tasks" \
+  -F "small_purchase=@项目查询_最新.xlsx" \
+  -F "reuse_existing=true" -F "async_mode=true"
+```
+
+#### Python（`httpx`）
+
+```python
+import time
+from pathlib import Path
+import httpx
+
+BASE_URL = "http://127.0.0.1:8000/api/v1"
+
+
+def run_risk_inspection(ledger_file: Path, small_file: Path, save_excel: Path) -> dict:
+    with httpx.Client(timeout=60.0) as client:
+        with ledger_file.open("rb") as f1, small_file.open("rb") as f2:
+            resp = client.post(
+                f"{BASE_URL}/tasks",
+                files={
+                    "project_ledger": (ledger_file.name, f1, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+                    "small_purchase": (small_file.name, f2, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+                },
+                data={"async_mode": "true", "use_semantic": "true"},
+            )
+        resp.raise_for_status()
+        task_id = resp.json()["data"]["task_id"]
+
+        while True:
+            prog = client.get(f"{BASE_URL}/tasks/{task_id}/progress").json()["data"]
+            if prog["status"] == "SUCCESS":
+                break
+            if prog["status"] == "FAILED":
+                raise RuntimeError(f"巡查分析失败: {prog['error_message']}")
+            time.sleep(0.5)
+
+        result = client.get(f"{BASE_URL}/tasks/{task_id}/result", params={"sections": "all"}).json()["data"]
+        save_excel.write_bytes(client.get(f"{BASE_URL}/tasks/{task_id}/exports/excel").content)
+        client.delete(f"{BASE_URL}/tasks/{task_id}").raise_for_status()
+        return result
+```
+
+#### Java（Spring Boot `RestTemplate`）
+
+```java
+import java.io.File;
+import java.util.Map;
+import org.springframework.core.io.FileSystemResource;
+import org.springframework.http.*;
+import org.springframework.util.LinkedMultiValueMap;
+import org.springframework.util.MultiValueMap;
+import org.springframework.web.client.RestTemplate;
+
+public class RiskInspectionClient {
+
+    private static final String BASE_URL = "http://127.0.0.1:8000/api/v1";
+    private final RestTemplate restTemplate = new RestTemplate();
+
+    @SuppressWarnings("unchecked")
+    public Map<String, Object> analyzeAndFetchResult(File projectLedger, File smallPurchase)
+            throws InterruptedException {
+        HttpHeaders headers = new HttpHeaders();
+        headers.setContentType(MediaType.MULTIPART_FORM_DATA);
+
+        MultiValueMap<String, Object> body = new LinkedMultiValueMap<>();
+        body.add("project_ledger", new FileSystemResource(projectLedger));
+        body.add("small_purchase", new FileSystemResource(smallPurchase));
+        body.add("async_mode", "true");
+        body.add("use_semantic", "true");
+
+        ResponseEntity<Map> submitResp = restTemplate.postForEntity(
+                BASE_URL + "/tasks", new HttpEntity<>(body, headers), Map.class);
+        String taskId = String.valueOf(((Map<String, Object>) submitResp.getBody().get("data")).get("task_id"));
+
+        while (true) {
+            Map<String, Object> progBody = restTemplate.getForObject(
+                    BASE_URL + "/tasks/{id}/progress", Map.class, taskId);
+            Map<String, Object> prog = (Map<String, Object>) progBody.get("data");
+            String status = String.valueOf(prog.get("status"));
+            if ("SUCCESS".equals(status)) break;
+            if ("FAILED".equals(status)) {
+                throw new IllegalStateException("Risk analysis failed: " + prog.get("error_message"));
+            }
+            Thread.sleep(500L);
+        }
+
+        try {
+            Map<String, Object> resultBody = restTemplate.getForObject(
+                    BASE_URL + "/tasks/{id}/result?sections=all", Map.class, taskId);
+            return (Map<String, Object>) resultBody.get("data");
+        } finally {
+            restTemplate.delete(BASE_URL + "/tasks/{id}", taskId);
+        }
+    }
+}
+```
+
 ## 测试
 
 ```bash
 python -m pytest -q
 ```
 
-测试覆盖：金额/日期解析、下浮点折算与时间回退、供应商代码回填、名称提取与同义词、应招未招去重与边界、6 个月窗口与单笔超限 R0、全量分母与 0 值补齐、CLI 联动过滤与失败审计、Excel/JSONL/SQLite 输出及配置/Schema 一致性校验。
+测试共 65 项，覆盖：金额/日期解析、下浮点折算与时间回退、供应商代码回填、名称提取与同义词、语义向量匹配与聚类、应招未招去重与边界、6 个月窗口与单笔超限 R0、方案 A 零星采购拆单去重合并、全量分母与 0 值补齐、CLI 联动过滤与失败审计、Excel/JSONL/SQLite 输出、配置/Schema 一致性校验，以及 HTTP API 计算组件（异步/同步上传、槽位替换与复用、SSE、Webhook 重试、内存导出、TTL 回收、错误码与内置前端静态资源）。
 
 ## 已知限制
 

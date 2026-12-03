@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import io
 import logging
+import zipfile
 from pathlib import Path
 from typing import Any, Callable
 
 from openpyxl import load_workbook
+from openpyxl.utils.exceptions import InvalidFileException
 from openpyxl.worksheet.worksheet import Worksheet
 
 from ..cleaning import normalize_category, normalize_text, parse_datetime, parse_decimal
@@ -18,20 +21,33 @@ LOGGER = logging.getLogger("risk_inspection")
 
 
 class ExcelDataSource:
-    """从导出的 xlsx 读取项目台账和零星采购明细。"""
+    """从导出的 xlsx（文件路径或字节流）读取项目台账和零星采购明细。"""
 
     def __init__(
         self,
         config: AppConfig,
         project_ledger_path: str | Path | None = None,
         small_purchase_path: str | Path | None = None,
+        *,
+        project_ledger_bytes: bytes | None = None,
+        small_purchase_bytes: bytes | None = None,
+        project_ledger_label: str = "",
+        small_purchase_label: str = "",
     ) -> None:
         self.config = config
-        self.project_ledger_path = Path(project_ledger_path) if project_ledger_path else None
-        self.small_purchase_path = Path(small_purchase_path) if small_purchase_path else None
+        self.project_ledger_path = (
+            Path(project_ledger_path) if project_ledger_path else None
+        )
+        self.small_purchase_path = (
+            Path(small_purchase_path) if small_purchase_path else None
+        )
+        self.project_ledger_bytes = project_ledger_bytes
+        self.small_purchase_bytes = small_purchase_bytes
+        self.project_ledger_label = project_ledger_label
+        self.small_purchase_label = small_purchase_label
 
     def load_project_ledger(self) -> LoadResult:
-        if self.project_ledger_path is None:
+        if self.project_ledger_path is None and self.project_ledger_bytes is None:
             return LoadResult(
                 records=[],
                 total_rows=0,
@@ -50,10 +66,12 @@ class ExcelDataSource:
             mapping,
             self._build_project_record,
             "项目台账",
+            raw_bytes=self.project_ledger_bytes,
+            label=self.project_ledger_label,
         )
 
     def load_small_purchases(self) -> LoadResult:
-        if self.small_purchase_path is None:
+        if self.small_purchase_path is None and self.small_purchase_bytes is None:
             return LoadResult(
                 records=[],
                 total_rows=0,
@@ -72,19 +90,44 @@ class ExcelDataSource:
             mapping,
             self._build_small_purchase_record,
             "零星采购明细",
+            raw_bytes=self.small_purchase_bytes,
+            label=self.small_purchase_label,
         )
 
     def _load(
         self,
-        path: Path,
+        path: Path | None,
         mapping: ColumnMapping,
         builder: Callable[[dict[str, Any], int], Any],
         source_label: str,
+        *,
+        raw_bytes: bytes | None = None,
+        label: str = "",
     ) -> LoadResult:
-        if not path.exists():
-            raise DataSourceError(f"{source_label}文件不存在：{path}")
+        stream: io.BytesIO | None = None
+        if raw_bytes is not None:
+            if not raw_bytes:
+                raise DataSourceError(f"{source_label}文件内容为空")
+            stream = io.BytesIO(raw_bytes)
+            source_ref: Path | io.BytesIO = stream
+            source_name = label or (str(path) if path else source_label)
+        elif path is not None:
+            if not path.exists():
+                raise DataSourceError(f"{source_label}文件不存在：{path}")
+            source_ref = path
+            source_name = label or str(path)
+        else:  # pragma: no cover - 防御分支
+            raise DataSourceError(f"{source_label}未指定路径或字节流")
 
-        workbook = load_workbook(path, read_only=True, data_only=True)
+        try:
+            workbook = load_workbook(source_ref, read_only=True, data_only=True)
+        except (OSError, zipfile.BadZipFile, InvalidFileException, ValueError) as exc:
+            if stream is not None:
+                stream.close()
+            raise DataSourceError(
+                f"{source_label}无法作为合法 Excel (.xlsx) 读取：{exc}"
+            ) from exc
+
         try:
             worksheet = self._select_sheet(workbook, mapping.sheet_name, source_label)
             header_row = next(
@@ -117,10 +160,12 @@ class ExcelDataSource:
             return LoadResult(
                 records=records,
                 total_rows=total_rows,
-                source_file=str(path),
+                source_file=source_name,
             )
         finally:
             workbook.close()
+            if stream is not None:
+                stream.close()
 
     @staticmethod
     def _select_sheet(workbook: Any, sheet_name: str, source_label: str) -> Worksheet:

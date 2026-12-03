@@ -1,0 +1,342 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>风险巡查计算组件 · 控制台与 API 调试台</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-icon" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+          <path d="m9 12 2 2 4-4"/>
+        </svg>
+      </span>
+      <span>风险巡查计算组件</span>
+      <span class="sub">无落库计算引擎</span>
+    </div>
+    <button type="button" class="health-pill" id="health" title="点击刷新组件状态">
+      <span class="dot" id="health-dot"></span>
+      <span id="health-text">正在连接服务…</span>
+    </button>
+    <div class="topbar-right">
+      <button type="button" class="task-chip" id="copy-task-chip" title="点击复制当前 task_id">
+        <span>当前任务</span>
+        <code id="current-task-id">—</code>
+      </button>
+      <a class="doc-link" href="/docs" target="_blank" rel="noopener">Swagger UI</a>
+    </div>
+  </header>
+
+  <div class="layout">
+    <nav class="sidebar" aria-label="主导航">
+      <div class="nav-group">
+        <div class="nav-title">业务巡查</div>
+        <button class="nav-btn active" data-view="upload">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+          <span>上传分析</span>
+        </button>
+        <button class="nav-btn" data-view="results">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="9" rx="1"/><rect x="14" y="3" width="7" height="5" rx="1"/><rect x="14" y="12" width="7" height="9" rx="1"/><rect x="3" y="16" width="7" height="5" rx="1"/></svg>
+          <span>结果驾驶舱</span>
+        </button>
+        <button class="nav-btn" data-view="tasks">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>
+          <span>任务列表</span>
+          <span class="nav-badge hidden" id="active-task-badge">0</span>
+        </button>
+        <button class="nav-btn" data-view="config">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+          <span>规则配置</span>
+        </button>
+      </div>
+      <div class="nav-group">
+        <div class="nav-title">研发调试</div>
+        <button class="nav-btn" data-view="debugger">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
+          <span>API 调试台</span>
+        </button>
+        <button class="nav-btn" data-view="logs">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>
+          <span>请求历史</span>
+        </button>
+      </div>
+    </nav>
+
+    <main class="content">
+      <!-- 1. 上传分析 -->
+      <section class="view active" id="view-upload">
+        <div class="page-head">
+          <div>
+            <h2>上传 Excel 触发风险巡查</h2>
+            <p class="page-desc">POST /api/v1/tasks · 仅替换上传侧固定槽位文件，不向 risk.db 写入业务结果</p>
+          </div>
+          <button type="button" class="btn" id="refresh-slots">刷新槽位状态</button>
+        </div>
+
+        <div class="card">
+          <form id="upload-form">
+            <div class="grid-2">
+              <div>
+                <div class="dropzone" data-slot="project_ledger">
+                  <input type="file" name="project_ledger" accept=".xlsx">
+                  <div class="dz-icon">
+                    <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
+                  </div>
+                  <div class="dz-title">项目台账 `project_ledger`（应招未招）</div>
+                  <div class="dz-sub">拖拽 .xlsx 到此处或点击选择（可单表留空）</div>
+                  <div class="dz-file hidden" id="file-badge-project_ledger"></div>
+                </div>
+                <div class="slot-pill" id="slot-project_ledger">已保存槽位：读取中…</div>
+              </div>
+              <div>
+                <div class="dropzone" data-slot="small_purchase">
+                  <input type="file" name="small_purchase" accept=".xlsx">
+                  <div class="dz-icon">
+                    <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
+                  </div>
+                  <div class="dz-title">零星采购明细 `small_purchase`（拆单疑点）</div>
+                  <div class="dz-sub">拖拽 .xlsx 到此处或点击选择（可单表留空）</div>
+                  <div class="dz-file hidden" id="file-badge-small_purchase"></div>
+                </div>
+                <div class="slot-pill" id="slot-small_purchase">已保存槽位：读取中…</div>
+              </div>
+            </div>
+
+            <div class="check-row">
+              <label class="check"><input type="checkbox" name="async_mode" checked> 异步执行（推荐，实时推送阶段进度）</label>
+              <label class="check"><input type="checkbox" name="reuse_existing"> 未上传侧复用已保存槽位（reuse_existing）</label>
+              <label class="check"><input type="checkbox" name="keep_in_memory"> 同步时保留内存结果（keep_in_memory）</label>
+              <div class="field" style="flex-direction:row;align-items:center;gap:8px;margin-left:auto">
+                <label style="white-space:nowrap">语义模型 use_semantic</label>
+                <select name="use_semantic">
+                  <option value="">默认（服务端配置）</option>
+                  <option value="true">开启（bge-small-zh-v1.5）</option>
+                  <option value="false">关闭（仅规则词典）</option>
+                </select>
+              </div>
+            </div>
+
+            <details class="advanced">
+              <summary>高级选项（期间/单位筛选、Webhook 回调、配置覆盖）</summary>
+              <div class="grid-3">
+                <div class="field"><label>期间 period</label><input name="period" placeholder="YYYY 或 YYYY-MM"></div>
+                <div class="field"><label>单位 unit</label><input name="unit" placeholder="如：湛江供电局"></div>
+                <div class="field"><label>同步裁剪 sections</label><input name="sections" placeholder="summary,alerts 或 all"></div>
+              </div>
+              <div class="grid-2" style="margin-top:10px">
+                <div class="field">
+                  <label>Webhook 回调 callback_url</label>
+                  <input name="callback_url" placeholder="http://backend.local/hook">
+                  <label class="check" style="margin-top:4px"><input type="checkbox" name="callback_include_result"> 回调体附带完整结果</label>
+                </div>
+                <div class="field"><label>配置覆盖 config_override (JSON)</label><textarea name="config_override" rows="2" class="mono" placeholder='{"fragmented_purchase":{"threshold":60000}}'></textarea></div>
+              </div>
+            </details>
+
+            <div class="actions">
+              <button type="submit" class="btn primary" id="upload-submit">提交分析</button>
+              <button type="button" class="btn" id="open-json-in-debugger">去 API 调试台推送 JSON</button>
+            </div>
+          </form>
+        </div>
+
+        <div class="card hidden" id="progress-card">
+          <div class="progress-head">
+            <h3>实时计算进度 <small id="progress-mode"></small></h3>
+            <span class="progress-pct-text" id="progress-pct">0%</span>
+          </div>
+          <div class="progress-wrap"><div class="progress-bar" id="progress-bar"></div></div>
+          <div class="progress-msg"><b id="progress-stage">—</b> · <span id="progress-message"></span></div>
+          <div class="stepper" id="progress-stepper"></div>
+          <div class="grid-2">
+            <div><h4>实时计数指标 metrics</h4><table class="kv" id="progress-metrics"></table></div>
+            <div><h4>阶段时间线 stage_history</h4><ol class="timeline" id="progress-history"></ol></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 2. 结果驾驶舱 -->
+      <section class="view" id="view-results">
+        <div class="page-head">
+          <div>
+            <h2>巡查结果驾驶舱</h2>
+            <p class="page-desc">点击预警明细或疑点分组任意行可滑出右侧详情抽屉查看完整 JSON 证据链</p>
+          </div>
+        </div>
+
+        <div class="card filters-bar">
+          <div class="field"><label>task_id</label><input id="res-task-id" placeholder="latest"></div>
+          <div class="field"><label>期间 period</label><input id="res-period" placeholder="YYYY 或 YYYY-MM"></div>
+          <div class="field"><label>单位 unit</label><input id="res-unit" placeholder="全部单位"></div>
+          <div class="actions">
+            <button class="btn primary" id="res-load">加载结果</button>
+            <button class="btn" id="res-export-excel">导出 Excel</button>
+            <button class="btn" id="res-export-jsonl">导出 JSONL</button>
+            <button class="btn" id="res-raw">原始 JSON</button>
+          </div>
+        </div>
+
+        <div class="kpis-main" id="kpis-main"></div>
+        <div class="kpis-sub" id="kpis-sub"></div>
+
+        <div class="grid-2">
+          <div class="card">
+            <h3>疑点金额占比与 R0–R3 分布</h3>
+            <div class="chart-split">
+              <div class="donut-wrap" id="ratio-donut"></div>
+              <div class="subrule-list" id="subrule-chart"></div>
+            </div>
+          </div>
+          <div class="card">
+            <h3>风险金额 Top 单位</h3>
+            <div class="table-wrap"><table id="top-units"></table></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="tabs" id="result-tabs">
+            <button class="tab active" data-tab="alerts">预警明细</button>
+            <button class="tab" data-tab="groups">疑点分组</button>
+            <button class="tab" data-tab="indicators">核心指标</button>
+            <button class="tab" data-tab="quality">数据质量</button>
+            <button class="tab" data-tab="details">质量明细</button>
+            <button class="tab" data-tab="names">名称提取</button>
+          </div>
+          <div class="tab-filters" id="tab-filters"></div>
+          <div class="table-wrap"><table id="tab-table"></table></div>
+          <div class="pager" id="tab-pager"></div>
+        </div>
+      </section>
+
+      <!-- 3. 任务列表 -->
+      <section class="view" id="view-tasks">
+        <div class="page-head">
+          <div>
+            <h2>内存任务列表</h2>
+            <p class="page-desc">GET /api/v1/tasks · 释放任务仅清理内存缓存，已上传的 Excel 槽位继续保留</p>
+          </div>
+        </div>
+        <div class="card filters-bar">
+          <div class="field">
+            <label>状态筛选</label>
+            <select id="tasks-status">
+              <option value="">全部状态</option>
+              <option>QUEUED</option><option>RUNNING</option><option>SUCCESS</option><option>FAILED</option>
+            </select>
+          </div>
+          <div class="actions"><button class="btn primary" id="tasks-refresh">刷新列表</button></div>
+        </div>
+        <div class="card">
+          <div class="table-wrap"><table id="tasks-table"></table></div>
+        </div>
+      </section>
+
+      <!-- 4. 规则配置 -->
+      <section class="view" id="view-config">
+        <div class="page-head">
+          <div>
+            <h2>规则配置与校验</h2>
+            <p class="page-desc">只读查看当前生效配置，或测试校验临时 config_override 片段（不落盘修改）</p>
+          </div>
+        </div>
+        <div class="grid-2">
+          <div class="card">
+            <h3>当前生效配置 <small>GET /api/v1/config</small></h3>
+            <div class="actions" style="margin:0 0 10px">
+              <button class="btn" id="config-load">加载配置</button>
+            </div>
+            <pre class="json-view scroll" id="config-view">点击“加载配置”获取…</pre>
+          </div>
+          <div class="card">
+            <h3>校验配置片段 <small>POST /api/v1/config/validate</small></h3>
+            <textarea id="config-input" rows="8" class="mono">{"fragmented_purchase": {"threshold": 60000}}</textarea>
+            <div class="actions">
+              <button class="btn primary" id="config-validate">校验片段</button>
+            </div>
+            <pre class="json-view scroll" id="config-result" style="margin-top:12px">等待校验…</pre>
+          </div>
+        </div>
+      </section>
+
+      <!-- 5. API 调试台 -->
+      <section class="view" id="view-debugger">
+        <div class="page-head">
+          <div>
+            <h2>交互式 API 调试台</h2>
+            <p class="page-desc">内置全部 19 个 /api/v1 端点：可视化填参、实时发送、SSE 事件流监控与多语言代码生成</p>
+          </div>
+        </div>
+        <div class="debugger-shell">
+          <aside class="catalog-panel">
+            <input class="catalog-search" id="dbg-search" placeholder="搜索端点名称或路径…">
+            <div id="dbg-catalog"></div>
+          </aside>
+          <div class="dbg-main" id="dbg-workbench"></div>
+        </div>
+      </section>
+
+      <!-- 6. 请求历史 -->
+      <section class="view" id="view-logs">
+        <div class="page-head">
+          <div>
+            <h2>请求历史记录</h2>
+            <p class="page-desc">保留最近 50 次接口调用，点击任意行查看响应详情或一键重放至 API 调试台</p>
+          </div>
+          <button class="btn" id="logs-clear">清空记录</button>
+        </div>
+        <div class="card">
+          <div class="table-wrap"><table id="logs-table"></table></div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- 右侧滑出详情抽屉 -->
+  <div class="drawer-backdrop hidden" id="detail-drawer">
+    <div class="drawer-panel">
+      <div class="drawer-head">
+        <h3 id="drawer-title" style="margin:0">记录详情</h3>
+        <div style="display:flex;gap:8px">
+          <button class="btn small" id="drawer-copy">复制 JSON</button>
+          <button class="btn small" id="drawer-close">关闭</button>
+        </div>
+      </div>
+      <div class="drawer-body">
+        <div id="drawer-summary"></div>
+        <pre class="json-view" id="drawer-json"></pre>
+      </div>
+    </div>
+  </div>
+
+  <!-- 多语言代码生成弹窗 -->
+  <div class="modal-backdrop hidden" id="code-modal">
+    <div class="modal-panel">
+      <div class="modal-head">
+        <h3 style="margin:0">生成后端调用代码</h3>
+        <button class="btn small" id="code-close">关闭</button>
+      </div>
+      <div class="modal-body">
+        <div class="tabs" id="code-tabs">
+          <button class="tab active" data-lang="curl">curl</button>
+          <button class="tab" data-lang="python">Python (httpx)</button>
+          <button class="tab" data-lang="java">Java (RestTemplate)</button>
+        </div>
+        <div class="actions" style="margin:0 0 10px;justify-content:flex-end">
+          <button class="btn small primary" id="code-copy">复制代码</button>
+        </div>
+        <pre class="code-block" id="code-content"></pre>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast-box" id="toasts"></div>
+
+  <script defer src="api-catalog.js"></script>
+  <script defer src="debugger.js"></script>
+  <script defer src="app.js"></script>
+</body>
+</html>

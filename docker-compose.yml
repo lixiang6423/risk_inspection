@@ -1,0 +1,51 @@
+services:
+  risk-inspection:
+    image: ${IMAGE_NAME:-risk-inspection-env}:${IMAGE_TAG:-0.1.0}
+    container_name: risk-inspection
+    restart: unless-stopped
+    user: "${APP_UID:-1000}:${APP_GID:-1000}"
+    ports:
+      - "${HOST_PORT:-8000}:8000"
+    environment:
+      TZ: Asia/Shanghai
+      PYTHONPATH: /app/src
+      FASTEMBED_CACHE_PATH: /models
+      HF_HUB_OFFLINE: ${HF_HUB_OFFLINE:-1}
+      EMBEDDING_API_KEY: ${EMBEDDING_API_KEY:-}
+    volumes:
+      - ${CODE_DIR:-.}/src:/app/src:ro
+      - ${CODE_DIR:-.}/config:/app/config:ro
+      - ${OUTPUT_DIR:-./output}:/app/output
+      - ${MODELS_DIR:-./models_cache}:/models
+    command:
+      - python
+      - -m
+      - risk_inspection
+      - serve
+      - --host
+      - "0.0.0.0"
+      - --port
+      - "8000"
+      - --upload-dir
+      - /app/output/uploads
+      - --ttl
+      - "${TASK_TTL:-1800}"
+      - --max-workers
+      - "${MAX_WORKERS:-2}"
+      - --max-cached-tasks
+      - "${MAX_CACHED_TASKS:-20}"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health', timeout=3)"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "3"

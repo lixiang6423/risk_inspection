@@ -425,6 +425,114 @@ public class RiskInspectionClient {
 }
 ```
 
+## 容器化部署（Docker Compose）
+
+镜像只包含 Python 3.11 运行时与 `pyproject.toml` 中的第三方依赖，**不含业务代码与向量模型**；代码、规则、输出与模型均在运行时挂载。配套文件：`Dockerfile`、`.dockerignore`、`docker-compose.yml`、`.env.example`。
+
+### 零初始化启动（目标机）
+
+`docker-compose.yml` 内置了一次性 `init-permissions` 容器（与业务镜像相同，以 root 运行），启动时自动完成：
+
+- 创建 `output/`、`output/uploads/`、`models_cache/`；
+- 将挂载目录属主修正为 `APP_UID:APP_GID`（默认 `1000:1000`，即镜像内的 `appuser`）。
+
+因此以下 4 条手工初始化命令**全部不再需要**：
+
+```bash
+# 以下命令已由 init-permissions 容器自动完成，无需执行
+mkdir -p ./output/uploads
+cp .env.example .env
+sed -i "s/^APP_UID=.*/APP_UID=$(id -u)/" .env
+sed -i "s/^APP_GID=.*/APP_GID=$(id -g)/" .env
+```
+
+应用自身也会在上传时自动创建 `output/uploads/`（见 `api/uploads.py`），`output/` 下的 SQLite/JSONL/Excel 与向量缓存同样会自动建父目录，初始化容器只负责解决**宿主机目录属主**问题。
+
+```bash
+# 目标机只需这一条（.env 可选，所有变量都有默认值）
+docker compose up -d
+
+# 宿主机部署用户 UID/GID 不是 1000 时，用一行前缀覆盖，无需改文件
+APP_UID=$(id -u) APP_GID=$(id -g) docker compose up -d
+
+docker compose ps
+docker compose logs init-permissions   # 应输出 [init] ... 属主已设为 ...
+curl -s http://127.0.0.1:8000/api/v1/health
+```
+
+> 仅当需要修改端口、镜像标签、挂载路径等默认值时才执行 `cp .env.example .env` 并按需编辑；`APP_UID` / `APP_GID` 也已无需 `sed`。
+
+### 在全新目录部署（含同机多套）
+
+```bash
+# 1. 新建干净部署目录（属主设为当前用户，避免 sudo 后目录归 root）
+sudo mkdir -p /opt/risk_inspection
+sudo chown "$(id -u):$(id -g)" /opt/risk_inspection
+
+# 2. 解包交付物并导入镜像
+scp risk_inspection_deploy.tar.gz user@目标主机:/tmp/     # 在构建机上执行
+tar -xzf /tmp/risk_inspection_deploy.tar.gz -C /opt/risk_inspection
+cd /opt/risk_inspection
+gunzip -c risk-inspection-env_0.1.0_amd64.tar.gz | docker load
+
+# 3. 启动（output/、output/uploads/ 由 init 容器自动创建，无需 mkdir）
+docker compose up -d
+docker compose ps
+curl -s http://127.0.0.1:8000/api/v1/health
+```
+
+同一主机再部署一套时，换新目录、新端口、新容器名即可（镜像共用）：
+
+```bash
+mkdir -p /opt/risk_inspection2
+tar -xzf /tmp/risk_inspection_deploy.tar.gz -C /opt/risk_inspection2
+cd /opt/risk_inspection2
+printf 'HOST_PORT=8001\nCONTAINER_NAME=risk-inspection-2\n' > .env
+docker compose up -d
+docker compose ps
+```
+
+> 部署目录解包后应包含：`docker-compose.yml`、`.env.example`、`src/`、`config/`、`models_cache/`、`risk-inspection-env_0.1.0_amd64.tar.gz`；`output/` 不需要预先创建。
+
+### 构建机：构建、预下载模型与打包（有网环境）
+
+```bash
+# 1. 构建 linux/amd64 纯净依赖镜像（末尾的 . 是构建上下文）
+docker buildx build --platform linux/amd64 --build-arg PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple -t risk-inspection-env:0.1.0 --load .
+docker image inspect risk-inspection-env:0.1.0 --format '{{.Os}}/{{.Architecture}}'   # 预期 linux/amd64
+
+# 2. 用刚构建的镜像预下载离线向量模型到 ./models_cache
+mkdir -p ./models_cache
+docker run --rm --user "$(id -u):$(id -g)" -e HF_ENDPOINT=https://hf-mirror.com -v "$(pwd)/models_cache:/models" risk-inspection-env:0.1.0 python -c "from fastembed import TextEmbedding; TextEmbedding(model_name='BAAI/bge-small-zh-v1.5')"
+
+# 3. 导出镜像并打包全部交付物
+docker save risk-inspection-env:0.1.0 | gzip > risk-inspection-env_0.1.0_amd64.tar.gz
+tar -czf risk_inspection_deploy.tar.gz risk-inspection-env_0.1.0_amd64.tar.gz docker-compose.yml .env.example src config models_cache
+```
+
+### 目标机（离线 Linux x64）：导入并运行
+
+```bash
+mkdir -p /opt/risk_inspection
+tar -xzf risk_inspection_deploy.tar.gz -C /opt/risk_inspection
+cd /opt/risk_inspection
+gunzip -c risk-inspection-env_0.1.0_amd64.tar.gz | docker load
+docker compose up -d
+docker compose ps
+curl -s http://127.0.0.1:8000/api/v1/health
+
+# 验证容器内可离线加载向量模型（HF_HUB_OFFLINE=1）
+docker compose exec risk-inspection python -c "from fastembed import TextEmbedding; m = TextEmbedding('BAAI/bge-small-zh-v1.5'); print('dim =', len(next(m.embed(['房屋租赁']))))"
+```
+
+浏览器访问 `http://<主机IP>:8000/` 打开内置控制台；更新 `src/` 或 `config/rules.json` 后执行 `docker compose restart` 即可生效，无需重打镜像。
+
+### 权限排查
+
+- 若 `docker compose logs risk-inspection` 出现 `Permission denied`，确认启动时 `APP_UID:APP_GID` 与宿主机目录属主一致：`stat -c '%u:%g' output`，然后 `APP_UID=<uid> APP_GID=<gid> docker compose up -d`。
+- `models_cache/` 必须预先放入模型文件；目录为空会导致离线加载失败（初始化容器只能修权限，不能补文件）。
+- 替代方案：把创建目录与 `chown` 逻辑写进镜像 entrypoint（需 `gosu` 降权并重新构建镜像），可做到单容器零初始化；当前采用一次性 init 容器是为了**免重建镜像**。
+
 ## 测试
 
 ```bash

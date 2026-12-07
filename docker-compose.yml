@@ -1,9 +1,45 @@
+# 目标机零初始化启动：
+#   docker compose up -d
+#
+# 首次启动会先运行一次性 init-permissions 容器（root），自动创建并修正
+# output/、output/uploads/、models_cache/ 的目录与属主，然后以非 root 用户
+# 启动 risk-inspection。因此不再需要手动执行：
+#   mkdir -p ./output/uploads
+#   cp .env.example .env
+#   sed -i "s/^APP_UID=.*/APP_UID=$(id -u)/" .env
+#   sed -i "s/^APP_GID=.*/APP_GID=$(id -g)/" .env
+#
+# 所有变量均有默认值，.env 为可选项；宿主机用户不是 1000 时可用一行前缀覆盖：
+#   APP_UID=$(id -u) APP_GID=$(id -g) docker compose up -d
 services:
+  # 一次性权限初始化容器：与业务镜像相同，仅以 root 创建目录并修正属主
+  init-permissions:
+    image: ${IMAGE_NAME:-risk-inspection-env}:${IMAGE_TAG:-0.1.0}
+    user: "0:0"
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -eu
+        mkdir -p /app/output/uploads
+        chown -R "${APP_UID:-1000}:${APP_GID:-1000}" /app/output
+        chown -R "${APP_UID:-1000}:${APP_GID:-1000}" /models
+        echo "[init] /app/output 与 /models 属主已设为 ${APP_UID:-1000}:${APP_GID:-1000}"
+    volumes:
+      - ${OUTPUT_DIR:-./output}:/app/output
+      - ${MODELS_DIR:-./models_cache}:/models
+    network_mode: "none"
+    restart: "no"
+    healthcheck:
+      disable: true
+
   risk-inspection:
     image: ${IMAGE_NAME:-risk-inspection-env}:${IMAGE_TAG:-0.1.0}
-    container_name: risk-inspection
+    container_name: ${CONTAINER_NAME:-risk-inspection}
     restart: unless-stopped
     user: "${APP_UID:-1000}:${APP_GID:-1000}"
+    depends_on:
+      init-permissions:
+        condition: service_completed_successfully
     ports:
       - "${HOST_PORT:-8000}:8000"
     environment:

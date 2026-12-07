@@ -258,8 +258,75 @@ def test_async_upload_progress_sse_results_exports_and_no_db(
         lines = [line for line in jsonl_resp.text.splitlines() if line.strip()]
         assert len(lines) == 2
 
-        # 无落库：整个过程未创建任何 .db 文件
+        # use_semantic=false 时，本次上传与分析不应在 tmp_path 下创建 SQLite 缓存
         assert list(tmp_path.rglob("*.db")) == []
+
+
+def test_semantic_upload_persists_cache_only_under_configured_path(
+    tmp_path: Path, config_path: Path
+) -> None:
+    upload_dir = tmp_path / "uploads"
+    cache_path = tmp_path / "embedding_cache.db"
+    small_rows = [
+        _small_row(
+            1,
+            "10kV保护装置液晶插件",
+            "sem-LX001",
+            "货物",
+            "测试供电局",
+            30000,
+            "供应商甲",
+            "C1",
+            20000,
+            datetime(2026, 1, 10),
+        ),
+        _small_row(
+            2,
+            "10kV保护装置通信插件",
+            "sem-LX002",
+            "货物",
+            "测试供电局",
+            30000,
+            "供应商甲",
+            "C1",
+            20000,
+            datetime(2026, 2, 10),
+        ),
+    ]
+    small_path = write_xlsx(
+        tmp_path / "small_sem.xlsx",
+        SMALL_PURCHASE_HEADERS,
+        small_rows,
+        sheet_name="项目查询",
+        header_row=2,
+    )
+    app = create_app(config_path=config_path, upload_dir=upload_dir)
+
+    with TestClient(app) as client:
+        with small_path.open("rb") as f_small:
+            resp = client.post(
+                "/api/v1/tasks",
+                files={
+                    "small_purchase": (
+                        "small_sem.xlsx",
+                        f_small,
+                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    ),
+                },
+                data={
+                    "async_mode": "false",
+                    "keep_in_memory": "true",
+                    "use_semantic": "true",
+                    "config_override": json.dumps(
+                        {"semantic": {"cache_path": str(cache_path)}}
+                    ),
+                },
+            )
+
+        assert resp.status_code == 200
+        assert cache_path.exists()
+        assert cache_path.stat().st_size > 0
+        assert list(tmp_path.rglob("*.db")) == [cache_path]
 
 
 def test_upload_slot_replacement_reuse_and_delete_preserves_files(

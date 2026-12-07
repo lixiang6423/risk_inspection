@@ -1,0 +1,128 @@
+# 目标机零初始化启动：
+#   docker compose up -d
+#
+# 首次启动会先运行一次性 init-permissions 容器（root），自动创建
+# output/uploads/，并只对 output/、output/uploads/、models_cache/ 顶层目录
+# 及 output/ 顶层普通文件做非递归 chown，然后以非 root 用户启动
+# risk-inspection。因此不再需要手动执行：
+#   mkdir -p ./output/uploads
+#   cp .env.example .env
+#   sed -i "s/^APP_UID=.*/APP_UID=$(id -u)/" .env
+#   sed -i "s/^APP_GID=.*/APP_GID=$(id -g)/" .env
+#
+# 所有变量均有默认值，.env 为可选项；宿主机用户不是 1000 时可用一行前缀覆盖：
+#   APP_UID=$(id -u) APP_GID=$(id -g) docker compose up -d
+#
+# OUTPUT_DIR / MODELS_DIR 必须是专用目录：最后一级目录名分别为 output /
+# models_cache，禁止填写 /、/opt、/home 等父目录，否则 init 容器会拒绝启动。
+services:
+  # 一次性权限初始化容器：与业务镜像相同，仅以 root 创建目录并修正顶层属主
+  init-permissions:
+    image: ${IMAGE_NAME:-risk-inspection-env}:${IMAGE_TAG:-0.1.0}
+    user: "0:0"
+    entrypoint: ["/bin/sh", "-c"]
+    environment:
+      OUTPUT_DIR: ${OUTPUT_DIR:-./output}
+      MODELS_DIR: ${MODELS_DIR:-./models_cache}
+      APP_UID: ${APP_UID:-1000}
+      APP_GID: ${APP_GID:-1000}
+    command:
+      - |
+        set -eu
+
+        # 去掉末尾斜杠，避免 "./output/" 之类误判
+        OUTPUT_DIR="$${OUTPUT_DIR:-}"
+        MODELS_DIR="$${MODELS_DIR:-}"
+        while [ "$${OUTPUT_DIR%/}" != "$$OUTPUT_DIR" ]; do OUTPUT_DIR="$${OUTPUT_DIR%/}"; done
+        while [ "$${MODELS_DIR%/}" != "$$MODELS_DIR" ]; do MODELS_DIR="$${MODELS_DIR%/}"; done
+
+        # 只允许专用目录，拒绝 /、/opt、/home 等父目录
+        case "/$$OUTPUT_DIR/" in
+          */output/) ;;
+          *)
+            echo "[init] OUTPUT_DIR 必须指向专用 output 目录：$$OUTPUT_DIR" >&2
+            exit 1
+            ;;
+        esac
+        case "/$$MODELS_DIR/" in
+          */models_cache/) ;;
+          *)
+            echo "[init] MODELS_DIR 必须指向专用 models_cache 目录：$$MODELS_DIR" >&2
+            exit 1
+            ;;
+        esac
+
+        TARGET_UID="$${APP_UID:-1000}"
+        TARGET_GID="$${APP_GID:-1000}"
+
+        mkdir -p /app/output/uploads
+
+        # 只修顶层目录，绝不递归
+        chown "$$TARGET_UID:$$TARGET_GID" /app/output /app/output/uploads /models
+
+        # 只修 output 顶层普通文件与 uploads 下普通文件，避免旧文件仍是 root 属主
+        find /app/output -maxdepth 1 -type f -exec chown "$$TARGET_UID:$$TARGET_GID" {} +
+        find /app/output/uploads -maxdepth 1 -type f -exec chown "$$TARGET_UID:$$TARGET_GID" {} +
+
+        echo "[init] /app/output、/app/output/uploads 与 /models 顶层属主已设为 $$TARGET_UID:$$TARGET_GID（非递归）"
+    volumes:
+      - ${OUTPUT_DIR:-./output}:/app/output
+      - ${MODELS_DIR:-./models_cache}:/models
+    network_mode: "none"
+    restart: "no"
+    healthcheck:
+      disable: true
+
+  risk-inspection:
+    image: ${IMAGE_NAME:-risk-inspection-env}:${IMAGE_TAG:-0.1.0}
+    container_name: ${CONTAINER_NAME:-risk-inspection}
+    restart: unless-stopped
+    user: "${APP_UID:-1000}:${APP_GID:-1000}"
+    depends_on:
+      init-permissions:
+        condition: service_completed_successfully
+    ports:
+      - "${HOST_PORT:-8000}:8000"
+    environment:
+      TZ: Asia/Shanghai
+      PYTHONPATH: /app/src
+      FASTEMBED_CACHE_PATH: /models
+      HF_HUB_OFFLINE: ${HF_HUB_OFFLINE:-1}
+      EMBEDDING_API_KEY: ${EMBEDDING_API_KEY:-}
+    volumes:
+      - ${CODE_DIR:-.}/src:/app/src:ro
+      - ${CODE_DIR:-.}/config:/app/config:ro
+      - ${OUTPUT_DIR:-./output}:/app/output
+      - ${MODELS_DIR:-./models_cache}:/models
+    command:
+      - python
+      - -m
+      - risk_inspection
+      - serve
+      - --host
+      - "0.0.0.0"
+      - --port
+      - "8000"
+      - --upload-dir
+      - /app/output/uploads
+      - --ttl
+      - "${TASK_TTL:-1800}"
+      - --max-workers
+      - "${MAX_WORKERS:-2}"
+      - --max-cached-tasks
+      - "${MAX_CACHED_TASKS:-20}"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health', timeout=3)"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "3"

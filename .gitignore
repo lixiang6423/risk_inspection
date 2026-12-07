@@ -14,6 +14,12 @@ venv/
 # 运行输出
 output/
 
+# 本地环境与部署产物（镜像 tar 约 190MB，不进入 Git）
+.env
+models_cache/
+risk_inspection_deploy.tar.gz
+risk-inspection-env_*.tar.gz
+
 # Excel 临时锁文件
 ~$*.xlsx
 

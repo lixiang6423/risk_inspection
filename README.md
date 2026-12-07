@@ -179,7 +179,7 @@ PYTHONPATH=src python -m risk_inspection analyze ...
 
 ## HTTP API 计算组件模式
 
-本项目可作为无落库、纯内存计算组件挂载到业务后端，支持上传 Excel 触发分析、实时获取阶段进度（轮询 / SSE / Webhook）并直接返回结构化结果或流式 Excel 报告；同时内置了纯原生 HTML/CSS/JS 前端测试控制台。
+本项目作为**无业务数据库**的计算组件挂载到业务后端：任务进度与结果仅保存在进程内存中（TTL 默认 1800 秒），不写入 `risk.db`；但上传的 Excel 槽位、`metadata.json`（原始文件名）与向量缓存 `embedding_cache.db`（文本原文）会持久化到 `output/`，容器部署时位于宿主机 bind mount，需要按数据安全要求清理。组件支持上传 Excel 触发分析、实时获取阶段进度（轮询 / SSE / Webhook）并直接返回结构化结果或流式 Excel 报告；同时内置了纯原生 HTML/CSS/JS 前端测试控制台。
 
 ```bash
 # 安装 API 依赖
@@ -217,6 +217,7 @@ python -m risk_inspection serve --host 0.0.0.0 --port 8000 --upload-dir output/u
 - 组件在 `--upload-dir` 仅维护两份固定槽位文件：`project_ledger.xlsx` 与 `small_purchase.xlsx`（外加 `metadata.json`）。
 - 仅在用户上传对应类型的 Excel 时通过临时文件原子替换（`os.replace`）更新槽位；分析完成后或调用 `DELETE /api/v1/tasks/{task_id}` 释放内存结果时均**保留已上传文件**，且可通过 `reuse_existing=true` 在只重传单表时复用另一张已上传台账。
 - 分析结果**不落库到 `risk.db`**，由调用方（主业务后端）拉取或通过 Webhook 接收后自行入库。
+- `--ttl` 只控制内存中的任务结果，**不会删除** `output/uploads/`、`metadata.json` 或 `output/embedding_cache.db`；容器部署时这些文件位于宿主机 bind mount，需要按数据安全要求定期清理（见“容器化部署 → 数据保留与清理”）。
 
 ### 核心架构与约定
 
@@ -433,8 +434,9 @@ public class RiskInspectionClient {
 
 `docker-compose.yml` 内置了一次性 `init-permissions` 容器（与业务镜像相同，以 root 运行），启动时自动完成：
 
-- 创建 `output/`、`output/uploads/`、`models_cache/`；
-- 将挂载目录属主修正为 `APP_UID:APP_GID`（默认 `1000:1000`，即镜像内的 `appuser`）。
+- 创建 `output/uploads/`；
+- 仅对 `output/`、`output/uploads/`、`models_cache/` 顶层目录及 `output/` 顶层普通文件执行**非递归** `chown`，不会递归修改宿主机目录树；
+- 校验 `OUTPUT_DIR` 最后一级目录名为 `output`、`MODELS_DIR` 最后一级目录名为 `models_cache`，拒绝 `/`、`/opt`、`/home` 等父目录。
 
 因此以下 4 条手工初始化命令**全部不再需要**：
 
@@ -446,7 +448,7 @@ sed -i "s/^APP_UID=.*/APP_UID=$(id -u)/" .env
 sed -i "s/^APP_GID=.*/APP_GID=$(id -g)/" .env
 ```
 
-应用自身也会在上传时自动创建 `output/uploads/`（见 `api/uploads.py`），`output/` 下的 SQLite/JSONL/Excel 与向量缓存同样会自动建父目录，初始化容器只负责解决**宿主机目录属主**问题。
+应用自身也会在上传时自动创建 `output/uploads/`（见 `api/uploads.py`），`output/` 下的 SQLite/JSONL/Excel 与向量缓存同样会自动建父目录；初始化容器只负责解决**顶层目录属主**问题，不再递归 `chown`。
 
 ```bash
 # 目标机只需这一条（.env 可选，所有变量都有默认值）
@@ -456,11 +458,11 @@ docker compose up -d
 APP_UID=$(id -u) APP_GID=$(id -g) docker compose up -d
 
 docker compose ps
-docker compose logs init-permissions   # 应输出 [init] ... 属主已设为 ...
+docker compose logs init-permissions   # 应输出 [init] ... 顶层属主已设为 ...
 curl -s http://127.0.0.1:8000/api/v1/health
 ```
 
-> 仅当需要修改端口、镜像标签、挂载路径等默认值时才执行 `cp .env.example .env` 并按需编辑；`APP_UID` / `APP_GID` 也已无需 `sed`。
+> 仅当需要修改端口、镜像标签、挂载路径等默认值时才执行 `cp .env.example .env` 并按需编辑；`APP_UID` / `APP_GID` 也已无需 `sed`。`OUTPUT_DIR` / `MODELS_DIR` 必须是专用目录（最后一级分别为 `output` / `models_cache`），不要填 `/`、`/opt`、`/home` 这类父目录。
 
 ### 在全新目录部署（含同机多套）
 
@@ -527,10 +529,47 @@ docker compose exec risk-inspection python -c "from fastembed import TextEmbeddi
 
 浏览器访问 `http://<主机IP>:8000/` 打开内置控制台；更新 `src/` 或 `config/rules.json` 后执行 `docker compose restart` 即可生效，无需重打镜像。
 
+### 数据保留与清理
+
+容器部署时，以下文件会落在宿主机 `OUTPUT_DIR`（默认 `./output`）：
+
+| 路径 | 内容 | 是否自动清理 |
+|---|---|---|
+| `output/uploads/project_ledger.xlsx` | 项目台账原始文件 | 否 |
+| `output/uploads/small_purchase.xlsx` | 零星采购原始文件 | 否 |
+| `output/uploads/metadata.json` | 原始文件名等元数据 | 否 |
+| `output/embedding_cache.db` | 向量缓存（`text` 列保存原文） | 否 |
+
+`--ttl` 只回收内存中的任务结果，不会删除上述文件。需要清理时：
+
+```bash
+# 停止业务容器后清理，再启动
+docker compose stop risk-inspection
+rm -rf output/uploads/*
+rm -f output/embedding_cache.db
+docker compose start risk-inspection
+```
+
+如不希望上传文件持久化，可给业务容器增加 tmpfs（容器重启后丢失，`reuse_existing=true` 不能跨重启复用）：
+
+```yaml
+    tmpfs:
+      - /app/output/uploads:size=512m,mode=1777
+```
+
 ### 权限排查
 
 - 若 `docker compose logs risk-inspection` 出现 `Permission denied`，确认启动时 `APP_UID:APP_GID` 与宿主机目录属主一致：`stat -c '%u:%g' output`，然后 `APP_UID=<uid> APP_GID=<gid> docker compose up -d`。
-- `models_cache/` 必须预先放入模型文件；目录为空会导致离线加载失败（初始化容器只能修权限，不能补文件）。
+- `models_cache/` 必须预先放入模型文件；目录为空会导致离线加载失败（初始化容器只能修顶层目录属主，不能补文件）。
+- `init-permissions` 只做非递归 `chown`：如果升级时旧文件属主异常，先停止服务，再手动修正 `output/` 顶层与 `output/uploads/` 的属主后启动（不要对 `/`、`/opt` 等父目录执行）：
+
+  ```bash
+  docker compose stop risk-inspection
+  chown -R "$(id -u):$(id -g)" output/uploads
+  chown "$(id -u):$(id -g)" output
+  docker compose start risk-inspection
+  ```
+
 - 替代方案：把创建目录与 `chown` 逻辑写进镜像 entrypoint（需 `gosu` 降权并重新构建镜像），可做到单容器零初始化；当前采用一次性 init 容器是为了**免重建镜像**。
 
 ## 测试
@@ -539,7 +578,9 @@ docker compose exec risk-inspection python -c "from fastembed import TextEmbeddi
 python -m pytest -q
 ```
 
-测试共 65 项，覆盖：金额/日期解析、下浮点折算与时间回退、供应商代码回填、名称提取与同义词、语义向量匹配与聚类、应招未招去重与边界、6 个月窗口与单笔超限 R0、方案 A 零星采购拆单去重合并、全量分母与 0 值补齐、CLI 联动过滤与失败审计、Excel/JSONL/SQLite 输出、配置/Schema 一致性校验，以及 HTTP API 计算组件（异步/同步上传、槽位替换与复用、SSE、Webhook 重试、内存导出、TTL 回收、错误码与内置前端静态资源）。
+测试共 66 项，覆盖：金额/日期解析、下浮点折算与时间回退、供应商代码回填、名称提取与同义词、语义向量匹配与聚类、应招未招去重与边界、6 个月窗口与单笔超限 R0、方案 A 零星采购拆单去重合并、全量分母与 0 值补齐、CLI 联动过滤与失败审计、Excel/JSONL/SQLite 输出、配置/Schema 一致性校验，以及 HTTP API 计算组件（异步/同步上传、槽位替换与复用、SSE、Webhook 重试、内存导出、TTL 回收、错误码与内置前端静态资源）。
+
+CI 配置见 `.github/workflows/ci.yml`：自动执行 `pytest`、`docker compose config`，并构建镜像做一次 `/api/v1/health` 健康检查冒烟。
 
 ## 已知限制
 

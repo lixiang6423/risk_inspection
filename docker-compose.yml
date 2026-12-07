@@ -31,40 +31,40 @@ services:
         set -eu
 
         # 去掉末尾斜杠，避免 "./output/" 之类误判
-        OUTPUT_DIR="${OUTPUT_DIR:-}"
-        MODELS_DIR="${MODELS_DIR:-}"
-        while [ "${OUTPUT_DIR%/}" != "$OUTPUT_DIR" ]; do OUTPUT_DIR="${OUTPUT_DIR%/}"; done
-        while [ "${MODELS_DIR%/}" != "$MODELS_DIR" ]; do MODELS_DIR="${MODELS_DIR%/}"; done
+        OUTPUT_DIR="$${OUTPUT_DIR:-}"
+        MODELS_DIR="$${MODELS_DIR:-}"
+        while [ "$${OUTPUT_DIR%/}" != "$$OUTPUT_DIR" ]; do OUTPUT_DIR="$${OUTPUT_DIR%/}"; done
+        while [ "$${MODELS_DIR%/}" != "$$MODELS_DIR" ]; do MODELS_DIR="$${MODELS_DIR%/}"; done
 
         # 只允许专用目录，拒绝 /、/opt、/home 等父目录
-        case "/$OUTPUT_DIR/" in
+        case "/$$OUTPUT_DIR/" in
           */output/) ;;
           *)
-            echo "[init] OUTPUT_DIR 必须指向专用 output 目录：$OUTPUT_DIR" >&2
+            echo "[init] OUTPUT_DIR 必须指向专用 output 目录：$$OUTPUT_DIR" >&2
             exit 1
             ;;
         esac
-        case "/$MODELS_DIR/" in
+        case "/$$MODELS_DIR/" in
           */models_cache/) ;;
           *)
-            echo "[init] MODELS_DIR 必须指向专用 models_cache 目录：$MODELS_DIR" >&2
+            echo "[init] MODELS_DIR 必须指向专用 models_cache 目录：$$MODELS_DIR" >&2
             exit 1
             ;;
         esac
 
-        TARGET_UID="${APP_UID:-1000}"
-        TARGET_GID="${APP_GID:-1000}"
+        TARGET_UID="$${APP_UID:-1000}"
+        TARGET_GID="$${APP_GID:-1000}"
 
         mkdir -p /app/output/uploads
 
         # 只修顶层目录，绝不递归
-        chown "$TARGET_UID:$TARGET_GID" /app/output /app/output/uploads /models
+        chown "$$TARGET_UID:$$TARGET_GID" /app/output /app/output/uploads /models
 
         # 只修 output 顶层普通文件与 uploads 下普通文件，避免旧文件仍是 root 属主
-        find /app/output -maxdepth 1 -type f -exec chown "$TARGET_UID:$TARGET_GID" {} +
-        find /app/output/uploads -maxdepth 1 -type f -exec chown "$TARGET_UID:$TARGET_GID" {} +
+        find /app/output -maxdepth 1 -type f -exec chown "$$TARGET_UID:$$TARGET_GID" {} +
+        find /app/output/uploads -maxdepth 1 -type f -exec chown "$$TARGET_UID:$$TARGET_GID" {} +
 
-        echo "[init] /app/output、/app/output/uploads 与 /models 顶层属主已设为 $TARGET_UID:$TARGET_GID（非递归）"
+        echo "[init] /app/output、/app/output/uploads 与 /models 顶层属主已设为 $$TARGET_UID:$$TARGET_GID（非递归）"
     volumes:
       - ${OUTPUT_DIR:-./output}:/app/output
       - ${MODELS_DIR:-./models_cache}:/models
